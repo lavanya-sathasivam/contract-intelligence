@@ -1,0 +1,146 @@
+import enum
+from datetime import date, datetime
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from app.models.contract import ContractStatus
+
+
+NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+ClientName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+ContractTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class ClientCreate(BaseModel):
+    name: ClientName
+
+
+class ClientUpdate(BaseModel):
+    name: ClientName
+
+
+class ClientRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class SuggestionStatus(str, enum.Enum):
+    SUGGESTED = "suggested"
+    UNAVAILABLE = "unavailable"
+    AMBIGUOUS = "ambiguous"
+
+
+class TextFieldSuggestion(BaseModel):
+    value: str | None
+    status: SuggestionStatus
+    reason: str | None = None
+
+
+class DateFieldSuggestion(BaseModel):
+    value: date | None
+    status: SuggestionStatus
+    reason: str | None = None
+
+
+class ContractMetadataSuggestions(BaseModel):
+    title: TextFieldSuggestion
+    client: TextFieldSuggestion
+    effective_date: DateFieldSuggestion
+    expiration_date: DateFieldSuggestion
+
+
+class MetadataSuggestionsRead(BaseModel):
+    suggestions: ContractMetadataSuggestions
+
+
+class CategoryCreate(BaseModel):
+    name: NonEmptyName
+
+
+class CategoryUpdate(BaseModel):
+    name: NonEmptyName
+
+
+class CategoryRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    created_at: datetime
+
+
+class TagCreate(BaseModel):
+    name: NonEmptyName
+
+
+class TagRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    created_at: datetime
+
+
+class ContractVersionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    version_number: int
+    original_filename: str
+    content_type: str
+    file_size: int
+    sha256: str
+    uploaded_at: datetime
+
+
+class ContractRead(BaseModel):
+    id: int
+    title: str
+    client_id: int | None
+    client: ClientRead | None
+    effective_date: date | None
+    expiration_date: date | None
+    status: ContractStatus
+    category_id: int | None
+    category: CategoryRead | None
+    tags: list[TagRead]
+    version_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ContractUpdate(BaseModel):
+    title: ContractTitle | None = None
+    client_id: int | None = Field(default=None, ge=1)
+    effective_date: date | None = None
+    expiration_date: date | None = None
+    status: ContractStatus | None = None
+    category_id: int | None = Field(default=None, ge=1)
+    tag_ids: list[int] | None = None
+
+    @field_validator("tag_ids")
+    @classmethod
+    def tag_ids_must_be_unique(cls, value: list[int] | None) -> list[int] | None:
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("tag_ids must not contain duplicates.")
+        if value is not None and any(tag_id < 1 for tag_id in value):
+            raise ValueError("tag_ids must contain positive integers.")
+        return value
+
+
+class ContractTagUpdate(BaseModel):
+    tag_ids: list[int]
+
+    @field_validator("tag_ids")
+    @classmethod
+    def tag_ids_must_be_unique(cls, value: list[int]) -> list[int]:
+        if len(value) != len(set(value)):
+            raise ValueError("tag_ids must not contain duplicates.")
+        if any(tag_id < 1 for tag_id in value):
+            raise ValueError("tag_ids must contain positive integers.")
+        return value

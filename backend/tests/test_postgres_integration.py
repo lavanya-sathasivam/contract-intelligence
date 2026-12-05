@@ -1,0 +1,152 @@
+import os
+import tempfile
+import uuid
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings
+from app.db.session import get_db
+from app.dependencies import get_storage
+from app.main import app
+from app.storage import LocalDocumentStorage
+
+
+def create_docx_bytes() -> bytes:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+            'wordprocessingml/2006/main"><w:body/></w:document>',
+        )
+    return buffer.getvalue()
+
+
+def create_pdf_bytes() -> bytes:
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buffer = BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+PDF_BYTES = create_pdf_bytes()
+
+
+@pytest.fixture
+def postgres_api():
+    if os.environ.get("RUN_POSTGRES_INTEGRATION") != "1":
+        pytest.skip("Set RUN_POSTGRES_INTEGRATION=1 to run against local PostgreSQL.")
+
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    settings = Settings(_env_file=env_file)
+    database_url = make_url(settings.database_url)
+    allowed_hosts = {None, "localhost", "127.0.0.1", "::1", "postgres"}
+    if database_url.get_backend_name() != "postgresql" or database_url.host not in allowed_hosts:
+        pytest.fail("Integration tests require the configured local PostgreSQL database.")
+
+    engine = create_engine(
+        settings.database_url,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 5},
+    )
+    connection = engine.connect()
+    outer_transaction = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        autoflush=False,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    session = factory()
+    storage_directory = tempfile.TemporaryDirectory(prefix="contract-intelligence-it-")
+    storage = LocalDocumentStorage(Path(storage_directory.name) / "documents")
+    client_name = f"Milestone 2 integration {uuid.uuid4()}"
+
+    def override_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        with TestClient(app) as test_client:
+            yield test_client, storage.root, client_name
+    finally:
+        app.dependency_overrides.clear()
+        session.close()
+        if outer_transaction.is_active:
+            outer_transaction.rollback()
+        connection.close()
+        try:
+            with engine.connect() as verification_connection:
+                remaining = verification_connection.scalar(
+                    text("SELECT count(*) FROM clients WHERE name = :client_name"),
+                    {"client_name": client_name},
+                )
+                if remaining != 0:
+                    raise AssertionError("The isolated integration client was not rolled back.")
+        finally:
+            engine.dispose()
+            storage_directory.cleanup()
+
+
+@pytest.mark.postgres_integration
+def test_postgres_client_contract_version_and_download_workflow(postgres_api):
+    client, storage_root, client_name = postgres_api
+
+    created_client = client.post("/api/clients", json={"name": client_name})
+    assert created_client.status_code == 201
+    client_id = created_client.json()["id"]
+    assert client.get(f"/api/clients/{client_id}").json()["name"] == client_name
+
+    contract = client.post(
+        "/api/contracts",
+        data={"title": "Integration Agreement", "status": "Draft", "client_id": client_id},
+        files={"file": ("integration.pdf", PDF_BYTES, "application/pdf")},
+    )
+    assert contract.status_code == 201
+    contract_id = contract.json()["id"]
+    details = client.get(f"/api/contracts/{contract_id}")
+    assert details.status_code == 200
+    assert details.json()["client"]["id"] == client_id
+
+    first_version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    original_download = client.get(f"/api/contracts/{contract_id}/download")
+    assert original_download.status_code == 200
+    assert original_download.content == PDF_BYTES
+
+    second_contents = create_docx_bytes()
+    second_version = client.post(
+        f"/api/contracts/{contract_id}/versions",
+        files={"file": ("integration-v2.docx", second_contents, "application/octet-stream")},
+    )
+    assert second_version.status_code == 201
+    versions = client.get(f"/api/contracts/{contract_id}/versions").json()
+    assert [version["version_number"] for version in versions] == [1, 2]
+    assert versions[0]["id"] == first_version["id"]
+
+    original_again = client.get(f"/api/contracts/{contract_id}/download")
+    previous_version = client.get(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/download"
+    )
+    current_version = client.get(
+        f"/api/contracts/{contract_id}/versions/{second_version.json()['id']}/download"
+    )
+    assert original_again.status_code == previous_version.status_code == 200
+    assert original_again.content == previous_version.content == PDF_BYTES
+    assert current_version.status_code == 200
+    assert current_version.content == second_contents
+    assert len(list((storage_root / "contracts" / str(contract_id)).iterdir())) == 2
