@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "@/lib/api/client";
 import { getContracts } from "@/lib/api/contracts";
@@ -158,11 +159,19 @@ export function ContractsDashboard() {
             Search and review contract records across your workspace.
           </p>
         </div>
-        <p className="text-sm text-slate-500" aria-live="polite">
-          {loading
-            ? "Loading contracts…"
-            : `${contracts.length} ${contracts.length === 1 ? "contract" : "contracts"}`}
-        </p>
+        <div className="flex items-center justify-between gap-4 sm:justify-end">
+          <p className="text-sm text-slate-500" aria-live="polite">
+            {loading
+              ? "Loading contracts…"
+              : `${contracts.length} ${contracts.length === 1 ? "contract" : "contracts"}`}
+          </p>
+          <Link
+            href="/contracts/new"
+            className="shrink-0 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 focus:outline-none focus:ring-2 focus:ring-slate-400 focus:ring-offset-2"
+          >
+            New contract
+          </Link>
+        </div>
       </div>
 
       <ContractFilters

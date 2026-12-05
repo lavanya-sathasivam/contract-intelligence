@@ -6,7 +6,7 @@ async function getList<T>(
   resourceName: string,
   signal?: AbortSignal,
 ): Promise<T[]> {
-  const result = await requestJson<T[]>(path, signal);
+  const result = await requestJson<T[]>(path, { signal });
   if (!Array.isArray(result)) {
     throw new ApiError(
       `The API returned an empty or invalid ${resourceName} list.`,

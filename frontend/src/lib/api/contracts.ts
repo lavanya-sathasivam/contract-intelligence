@@ -1,5 +1,9 @@
 import { ApiError, requestJson } from "./client";
-import type { ContractListParams, ContractRead } from "./types";
+import type {
+  ContractCreateInput,
+  ContractListParams,
+  ContractRead,
+} from "./types";
 
 function buildContractQuery(params: ContractListParams): string {
   const query = new URLSearchParams();
@@ -35,7 +39,7 @@ export async function getContracts(
 ): Promise<ContractRead[]> {
   const result = await requestJson<ContractRead[]>(
     `/api/contracts${buildContractQuery(params)}`,
-    signal,
+    { signal },
   );
   if (!Array.isArray(result)) {
     throw new ApiError("The API returned an empty or invalid contract list.", 200);
@@ -53,10 +57,47 @@ export async function getContract(
 
   const result = await requestJson<ContractRead>(
     `/api/contracts/${encodeURIComponent(String(contractId))}`,
-    signal,
+    { signal },
   );
   if (typeof result !== "object" || result === null) {
     throw new ApiError("The API returned an empty or invalid contract.", 200);
+  }
+  return result;
+}
+
+export async function createContract(
+  file: File,
+  metadata: ContractCreateInput,
+  signal?: AbortSignal,
+): Promise<ContractRead> {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("title", metadata.title);
+  formData.append("status", metadata.status);
+
+  if (metadata.client_id !== undefined) {
+    formData.append("client_id", String(metadata.client_id));
+  }
+  if (metadata.effective_date) {
+    formData.append("effective_date", metadata.effective_date);
+  }
+  if (metadata.expiration_date) {
+    formData.append("expiration_date", metadata.expiration_date);
+  }
+  if (metadata.category_id !== undefined) {
+    formData.append("category_id", String(metadata.category_id));
+  }
+  for (const tagId of metadata.tag_ids ?? []) {
+    formData.append("tag_ids", String(tagId));
+  }
+
+  const result = await requestJson<ContractRead>("/api/contracts", {
+    method: "POST",
+    body: formData,
+    signal,
+  });
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned an empty or invalid contract.", 201);
   }
   return result;
 }

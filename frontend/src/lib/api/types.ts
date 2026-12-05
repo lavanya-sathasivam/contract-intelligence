@@ -40,6 +40,41 @@ export interface ContractRead {
   updated_at: string;
 }
 
+export type SuggestionStatus = "suggested" | "unavailable" | "ambiguous";
+
+export interface TextFieldSuggestion {
+  value: string | null;
+  status: SuggestionStatus;
+  reason: string | null;
+}
+
+export interface DateFieldSuggestion {
+  value: string | null;
+  status: SuggestionStatus;
+  reason: string | null;
+}
+
+export interface ContractMetadataSuggestions {
+  title: TextFieldSuggestion;
+  client: TextFieldSuggestion;
+  effective_date: DateFieldSuggestion;
+  expiration_date: DateFieldSuggestion;
+}
+
+export interface MetadataSuggestionsRead {
+  suggestions: ContractMetadataSuggestions;
+}
+
+export interface ContractCreateInput {
+  title: string;
+  client_id?: number;
+  effective_date?: string;
+  expiration_date?: string;
+  status: ContractStatus;
+  category_id?: number;
+  tag_ids?: number[];
+}
+
 export interface ContractListParams {
   q?: string;
   client_id?: number;

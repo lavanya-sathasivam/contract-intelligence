@@ -39,9 +39,9 @@ function getErrorMessage(body: unknown, status: number): string {
 
 export async function requestJson<T>(
   path: string,
-  signal?: AbortSignal,
+  init: RequestInit = {},
 ): Promise<T | undefined> {
-  const response = await fetch(path, { signal, cache: "no-store" });
+  const response = await fetch(path, { ...init, cache: "no-store" });
   const responseText = await response.text();
   let body: unknown;
 
