@@ -74,3 +74,33 @@ export async function requestJson<T>(
 
   return body as T;
 }
+
+export async function requestBlob(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ blob: Blob; contentDisposition: string | null }> {
+  const response = await fetch(path, { ...init, cache: "no-store" });
+  if (!response.ok) {
+    const responseText = await response.text();
+    let body: unknown;
+
+    if (responseText.trim()) {
+      try {
+        body = JSON.parse(responseText);
+      } catch {
+        body = responseText;
+      }
+    }
+
+    throw new ApiError(
+      getErrorMessage(body, response.status),
+      response.status,
+      body,
+    );
+  }
+
+  return {
+    blob: await response.blob(),
+    contentDisposition: response.headers.get("content-disposition"),
+  };
+}

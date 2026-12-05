@@ -1,8 +1,11 @@
-import { ApiError, requestJson } from "./client";
+import { ApiError, requestBlob, requestJson } from "./client";
 import type {
   ContractCreateInput,
   ContractListParams,
   ContractRead,
+  ContractTagUpdateInput,
+  ContractUpdateInput,
+  ContractVersionRead,
 } from "./types";
 
 function buildContractQuery(params: ContractListParams): string {
@@ -58,6 +61,125 @@ export async function getContract(
   const result = await requestJson<ContractRead>(
     `/api/contracts/${encodeURIComponent(String(contractId))}`,
     { signal },
+  );
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned an empty or invalid contract.", 200);
+  }
+  return result;
+}
+
+export async function getContractVersions(
+  contractId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionRead[]> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+
+  const result = await requestJson<ContractVersionRead[]>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions`,
+    { signal },
+  );
+  if (!Array.isArray(result)) {
+    throw new ApiError("The API returned an invalid contract version list.", 200);
+  }
+  return result;
+}
+
+export async function uploadContractVersion(
+  contractId: number,
+  file: File,
+  signal?: AbortSignal,
+): Promise<ContractVersionRead> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+
+  const formData = new FormData();
+  formData.append("file", file);
+  const result = await requestJson<ContractVersionRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions`,
+    { method: "POST", body: formData, signal },
+  );
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned an invalid contract version.", 201);
+  }
+  return result;
+}
+
+export function downloadOriginalContract(
+  contractId: number,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; contentDisposition: string | null }> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+
+  return requestBlob(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/download`,
+    { signal },
+  );
+}
+
+export function downloadContractVersion(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; contentDisposition: string | null }> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(versionId) || versionId < 1) {
+    throw new RangeError("versionId must be a positive integer.");
+  }
+
+  return requestBlob(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/download`,
+    { signal },
+  );
+}
+
+export async function updateContract(
+  contractId: number,
+  input: ContractUpdateInput,
+  signal?: AbortSignal,
+): Promise<ContractRead> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+
+  const result = await requestJson<ContractRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    },
+  );
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned an empty or invalid contract.", 200);
+  }
+  return result;
+}
+
+export async function updateContractTags(
+  contractId: number,
+  input: ContractTagUpdateInput,
+  signal?: AbortSignal,
+): Promise<ContractRead> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+
+  const result = await requestJson<ContractRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/tags`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    },
   );
   if (typeof result !== "object" || result === null) {
     throw new ApiError("The API returned an empty or invalid contract.", 200);

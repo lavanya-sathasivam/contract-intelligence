@@ -13,6 +13,10 @@ import { ApiError } from "@/lib/api/client";
 import { createContract } from "@/lib/api/contracts";
 import { suggestContractMetadata } from "@/lib/api/metadata";
 import { getCategories, getClients, getTags } from "@/lib/api/resources";
+import {
+  formatFileSize,
+  validateDocumentFile,
+} from "@/lib/contracts/document-file";
 import type {
   CategoryRead,
   ClientRead,
@@ -65,26 +69,6 @@ function getErrorMessage(error: unknown): string {
     return error.message;
   }
   return "The request could not be completed. Please try again.";
-}
-
-function validateFile(file: File): string | null {
-  if (!file.name.trim()) {
-    return "Choose a file with a valid filename.";
-  }
-  if (file.size === 0) {
-    return "This file is empty. Choose a non-empty PDF or DOCX document.";
-  }
-  const extension = file.name.toLowerCase().split(".").pop();
-  if (extension !== "pdf" && extension !== "docx") {
-    return "Choose a PDF or DOCX file.";
-  }
-  return null;
-}
-
-function formatFileSize(size: number): string {
-  if (size < 1024) return `${size} bytes`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function statusStyles(status: SuggestionStatus): string {
@@ -228,7 +212,7 @@ export function ContractUploadForm() {
       return;
     }
 
-    const validationError = validateFile(selected);
+    const validationError = validateDocumentFile(selected);
     if (validationError) {
       setFile(null);
       setSelectionError(validationError);

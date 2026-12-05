@@ -24,6 +24,10 @@ export interface TagRead {
   created_at: string;
 }
 
+export interface NamedResourceInput {
+  name: string;
+}
+
 export interface ContractRead {
   id: number;
   title: string;
@@ -38,6 +42,16 @@ export interface ContractRead {
   version_count: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ContractVersionRead {
+  id: number;
+  version_number: number;
+  original_filename: string;
+  content_type: string;
+  file_size: number;
+  sha256: string;
+  uploaded_at: string;
 }
 
 export type SuggestionStatus = "suggested" | "unavailable" | "ambiguous";
@@ -73,6 +87,19 @@ export interface ContractCreateInput {
   status: ContractStatus;
   category_id?: number;
   tag_ids?: number[];
+}
+
+export interface ContractUpdateInput {
+  title: string;
+  client_id: number | null;
+  effective_date: string | null;
+  expiration_date: string | null;
+  status: ContractStatus;
+  category_id: number | null;
+}
+
+export interface ContractTagUpdateInput {
+  tag_ids: number[];
 }
 
 export interface ContractListParams {
