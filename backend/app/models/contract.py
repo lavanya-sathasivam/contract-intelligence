@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Integer,
     Index,
+    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -89,6 +90,12 @@ class ClauseClassificationStatus(str, enum.Enum):
 class ClauseSegmentType(str, enum.Enum):
     CLAUSE = "clause"
     UNASSIGNED = "unassigned"
+
+
+class ClauseReviewStatus(str, enum.Enum):
+    NOT_REVIEWED = "not_reviewed"
+    REVIEWED = "reviewed"
+    NEEDS_REVIEW = "needs_review"
 
 
 class ClauseCategory(str, enum.Enum):
@@ -472,6 +479,11 @@ class ContractClause(Base):
     source_spans: Mapped[list["ContractClauseSourceSpan"]] = relationship(
         back_populates="clause", cascade="all, delete-orphan", order_by="ContractClauseSourceSpan.span_order"
     )
+    review_events: Mapped[list["ContractClauseReviewEvent"]] = relationship(
+        back_populates="clause",
+        cascade="all, delete-orphan",
+        order_by="ContractClauseReviewEvent.id",
+    )
 
 
 class ContractClauseSourceSpan(Base):
@@ -502,6 +514,38 @@ class ContractClauseSourceSpan(Base):
     def page_number(self) -> int | None:
         """Page is inherited from the original extraction block; DOCX blocks remain null."""
         return self.source_block.page_number
+
+
+class ContractClauseReviewEvent(Base):
+    """Append-only lawyer review snapshot; never alters automated clause evidence."""
+
+    __tablename__ = "contract_clause_review_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["clause_id", "analysis_id"],
+            ["contract_clauses.id", "contract_clauses.analysis_id"],
+            name="fk_clause_review_event_clause_analysis",
+            ondelete="CASCADE",
+        ),
+        Index("ix_clause_review_event_clause", "clause_id", "id"),
+        Index("ix_clause_review_event_analysis", "analysis_id"),
+        CheckConstraint(
+            "review_status IN ('reviewed', 'needs_review')",
+            name="ck_clause_review_event_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    clause_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    analysis_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    corrections: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    changed_fields: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    clause: Mapped[ContractClause] = relationship(back_populates="review_events")
 
 
 class ContractVersionStructure(Base):

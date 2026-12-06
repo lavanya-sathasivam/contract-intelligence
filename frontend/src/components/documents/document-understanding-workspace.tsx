@@ -387,6 +387,12 @@ export function DocumentUnderstandingWorkspace({
           >
             Back to contract details
           </Link>
+          <Link
+            href={`/contracts/${contractId}/versions/${versionId}/clauses`}
+            className="ml-4 text-sm font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-4 hover:text-indigo-900"
+          >
+            Clause Intelligence
+          </Link>
           <p className="mt-5 text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
             Document understanding
           </p>

@@ -515,6 +515,12 @@ function VersionCard({
           >
             Understand version {version.version_number}
           </Link>
+          <Link
+            href={`/contracts/${contractId}/versions/${version.id}/clauses`}
+            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-900 hover:bg-indigo-100"
+          >
+            Review clauses
+          </Link>
           <button
             type="button"
             disabled={downloadDisabled}

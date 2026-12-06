@@ -7,6 +7,10 @@ import type {
   ContractVersionNormalizationRead,
   ContractVersionQualityAssessmentRead,
   ContractVersionStructureRead,
+  ContractVersionClauseStatusRead,
+  ContractVersionClauseReviewsRead,
+  ContractClauseReviewInput,
+  ContractClauseReviewRead,
   ContractTagUpdateInput,
   ContractUpdateInput,
   ContractVersionRead,
@@ -250,6 +254,74 @@ export async function assessContractVersionQuality(
     { method: "POST", signal },
   );
   return requireObject(result, "The API returned invalid extraction quality.");
+}
+
+export async function getContractVersionClauses(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionClauseStatusRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionClauseStatusRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/clauses`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid clause analysis.");
+}
+
+export async function runContractVersionClauseAnalysis(
+  contractId: number,
+  versionId: number,
+  retry = false,
+  signal?: AbortSignal,
+): Promise<ContractVersionClauseStatusRead> {
+  validateVersionIds(contractId, versionId);
+  const query = retry ? "?retry=true" : "";
+  const result = await requestJson<ContractVersionClauseStatusRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/clauses${query}`,
+    { method: "POST", signal },
+  );
+  return requireObject(result, "The API returned invalid clause analysis.");
+}
+
+export async function getContractVersionClauseReviews(
+  contractId: number,
+  versionId: number,
+  analysisId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionClauseReviewsRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(analysisId) || analysisId < 1) {
+    throw new RangeError("analysisId must be a positive integer.");
+  }
+  const result = await requestJson<ContractVersionClauseReviewsRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/clauses/reviews?analysis_id=${analysisId}`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid clause review history.");
+}
+
+export async function saveContractClauseReview(
+  contractId: number,
+  versionId: number,
+  clauseId: number,
+  input: ContractClauseReviewInput,
+  signal?: AbortSignal,
+): Promise<ContractClauseReviewRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(clauseId) || clauseId < 1) {
+    throw new RangeError("clauseId must be a positive integer.");
+  }
+  const result = await requestJson<ContractClauseReviewRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/clauses/${clauseId}/reviews`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    },
+  );
+  return requireObject(result, "The API returned invalid clause review history.");
 }
 
 export function downloadOriginalContract(

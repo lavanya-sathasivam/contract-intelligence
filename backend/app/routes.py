@@ -42,6 +42,7 @@ from app.models import (
     ClauseClassificationStatus,
     ClauseSegmentType,
     ContractClause,
+    ContractClauseReviewEvent,
     ContractClauseSourceSpan,
     ContractExtractionBlock,
     ContractNormalizedBlock,
@@ -82,6 +83,10 @@ from app.schemas import (
     ContractSourceCoverageRangeRead,
     ContractVersionClauseAnalysisRead,
     ContractVersionClauseStatusRead,
+    ContractClauseReviewInput,
+    ContractClauseReviewEventRead,
+    ContractClauseReviewRead,
+    ContractVersionClauseReviewsRead,
     TagCreate,
     TagRead,
 )
@@ -1227,6 +1232,12 @@ def identify_contract_version_clauses(
                 + ", ".join(coverage.errors)
             )
         session.add_all(clauses)
+        session.flush()
+        _apply_clause_enrichment(
+            analysis,
+            clauses,
+            structure.elements if structure is not None else (),
+        )
         analysis.status = ClauseAnalysisStatus.COMPLETED
         analysis.completed_at = datetime.now(UTC)
         analysis.failure_detail = None
@@ -1321,21 +1332,7 @@ def classify_contract_version_clauses(
         )
 
     try:
-        enrichment = enrich_clauses(analysis.clauses, elements)
-        by_id = {clause.id: clause for clause in analysis.clauses}
-        if len(enrichment) != len(by_id) or any(item.clause_id not in by_id for item in enrichment):
-            raise ValueError("Clause enrichment returned incomplete clause references.")
-        for item in enrichment:
-            clause = by_id[item.clause_id]
-            clause.parent_clause_id = item.parent_clause_id
-            clause.hierarchy_level = item.hierarchy_level
-            clause.category = item.category.value
-            clause.classification_status = item.classification_status
-            clause.classification_confidence = item.classification_confidence
-            clause.classification_rule = item.classification_rule
-            clause.classification_evidence = item.classification_evidence
-        analysis.classification_ruleset_version = CLAUSE_INTELLIGENCE_RULESET_VERSION
-        analysis.classified_at = datetime.now(UTC)
+        _apply_clause_enrichment(analysis, analysis.clauses, elements)
         session.commit()
     except Exception as error:
         logger.exception(
@@ -1350,6 +1347,291 @@ def classify_contract_version_clauses(
     return _clause_status_read(session, contract_id, version, extraction)
 
 
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/clauses/{clause_id}/reviews",
+    response_model=ContractClauseReviewRead,
+)
+def get_contract_clause_reviews(
+    contract_id: int, version_id: int, clause_id: int, session: Database
+) -> ContractClauseReviewRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id
+    )
+    clause, analysis = _clause_review_context(
+        session, version, clause_id, extraction.id
+    )
+    return _clause_review_read(session, contract_id, version, clause, analysis)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/clauses/reviews",
+    response_model=ContractVersionClauseReviewsRead,
+)
+def get_contract_version_clause_reviews(
+    contract_id: int,
+    version_id: int,
+    session: Database,
+    analysis_id: int | None = Query(default=None, ge=1),
+) -> ContractVersionClauseReviewsRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id
+    )
+    query = (
+        select(ContractVersionClauseAnalysis)
+        .options(
+            selectinload(ContractVersionClauseAnalysis.clauses).selectinload(
+                ContractClause.review_events
+            )
+        )
+        .where(ContractVersionClauseAnalysis.contract_version_id == version.id)
+    )
+    if analysis_id is not None:
+        query = query.where(ContractVersionClauseAnalysis.id == analysis_id)
+    else:
+        query = query.where(
+            ContractVersionClauseAnalysis.source_extraction_id == extraction.id,
+            ContractVersionClauseAnalysis.status == ClauseAnalysisStatus.COMPLETED,
+        ).order_by(ContractVersionClauseAnalysis.id.desc()).limit(1)
+    analysis = session.scalar(query)
+    if analysis is None:
+        return ContractVersionClauseReviewsRead(
+            contract_id=contract_id,
+            version_id=version.id,
+            analysis_id=None,
+            is_current=False,
+            clauses=[],
+        )
+    is_current = _analysis_is_current(analysis, extraction.id)
+    return ContractVersionClauseReviewsRead(
+        contract_id=contract_id,
+        version_id=version.id,
+        analysis_id=analysis.id,
+        is_current=is_current,
+        clauses=[
+            _clause_review_payload(
+                contract_id,
+                version,
+                clause,
+                analysis,
+                list(clause.review_events),
+                is_current=is_current,
+            )
+            for clause in analysis.clauses
+        ],
+    )
+
+
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/clauses/{clause_id}/reviews",
+    response_model=ContractClauseReviewRead,
+)
+def add_contract_clause_review(
+    contract_id: int,
+    version_id: int,
+    clause_id: int,
+    review: ContractClauseReviewInput,
+    session: Database,
+) -> ContractClauseReviewRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, lock_version=True
+    )
+    clause, analysis = _clause_review_context(
+        session, version, clause_id, extraction.id
+    )
+    if not _analysis_is_current(analysis, extraction.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Superseded clause analyses are read-only.",
+        )
+
+    history = list(
+        session.scalars(
+            select(ContractClauseReviewEvent)
+            .where(ContractClauseReviewEvent.clause_id == clause.id)
+            .order_by(ContractClauseReviewEvent.id)
+        ).all()
+    )
+    corrections: dict[str, object] = {}
+    for event in history:
+        corrections.update(event.corrections)
+    changed_fields: list[str] = []
+    automated_values: dict[str, object] = {
+        "category": clause.category,
+        "heading": clause.heading,
+        "parent_clause_id": clause.parent_clause_id,
+        "corrected_text": clause.text,
+    }
+    for field in ("category", "heading", "parent_clause_id", "corrected_text"):
+        if field not in review.model_fields_set:
+            continue
+        value = getattr(review, field)
+        if field == "category" and value is not None:
+            value = value.value
+        previous = corrections.get(field, _REVIEW_VALUE_MISSING)
+        if previous == value:
+            continue
+        if previous is _REVIEW_VALUE_MISSING and value == automated_values[field]:
+            continue
+        changed_fields.append(field)
+        if previous is not _REVIEW_VALUE_MISSING and value == automated_values[field]:
+            corrections.pop(field, None)
+        else:
+            corrections[field] = value
+    prior_status = history[-1].review_status if history else None
+    if prior_status != review.review_status.value:
+        changed_fields.append("review_status")
+
+    if "parent_clause_id" in review.model_fields_set:
+        _validate_review_parent(
+            session,
+            analysis.id,
+            clause,
+            review.parent_clause_id,
+        )
+
+    event = ContractClauseReviewEvent(
+        clause_id=clause.id,
+        analysis_id=analysis.id,
+        review_status=review.review_status.value,
+        corrections=corrections,
+        changed_fields=changed_fields,
+    )
+    session.add(event)
+    try:
+        session.commit()
+    except Exception as error:
+        logger.exception("Clause review could not be saved for clause %s.", clause.id)
+        session.rollback()
+        raise HTTPException(
+            status_code=422,
+            detail="The clause review could not be saved safely.",
+        ) from error
+    return _clause_review_read(session, contract_id, version, clause, analysis)
+
+
+_REVIEW_VALUE_MISSING = object()
+
+
+def _clause_review_context(
+    session: Session,
+    version: ContractVersion,
+    clause_id: int,
+    current_extraction_id: int,
+) -> tuple[ContractClause, ContractVersionClauseAnalysis]:
+    result = session.execute(
+        select(ContractClause, ContractVersionClauseAnalysis)
+        .join(
+            ContractVersionClauseAnalysis,
+            ContractVersionClauseAnalysis.id == ContractClause.analysis_id,
+        )
+        .where(
+            ContractClause.id == clause_id,
+            ContractVersionClauseAnalysis.contract_version_id == version.id,
+        )
+    ).one_or_none()
+    if result is None:
+        raise HTTPException(status_code=404, detail="Clause not found for this version.")
+    clause, analysis = result
+    if analysis.source_extraction_id != current_extraction_id and analysis.status is not ClauseAnalysisStatus.SUPERSEDED:
+        raise HTTPException(status_code=409, detail="Clause analysis provenance is inconsistent.")
+    return clause, analysis
+
+
+def _analysis_is_current(
+    analysis: ContractVersionClauseAnalysis, extraction_id: int
+) -> bool:
+    return (
+        analysis.status is ClauseAnalysisStatus.COMPLETED
+        and analysis.source_extraction_id == extraction_id
+        and analysis.ruleset_version == CLAUSE_SEGMENTATION_RULESET_VERSION
+    )
+
+
+def _validate_review_parent(
+    session: Session,
+    analysis_id: int,
+    clause: ContractClause,
+    parent_clause_id: int | None,
+) -> None:
+    if clause.segment_type is ClauseSegmentType.UNASSIGNED and parent_clause_id is not None:
+        raise HTTPException(status_code=422, detail="Unassigned text cannot be placed in the clause hierarchy.")
+    clauses = list(
+        session.scalars(
+            select(ContractClause).where(ContractClause.analysis_id == analysis_id)
+        ).all()
+    )
+    by_id = {item.id: item for item in clauses}
+    if parent_clause_id is not None:
+        parent = by_id.get(parent_clause_id)
+        if parent is None or parent.segment_type is ClauseSegmentType.UNASSIGNED:
+            raise HTTPException(status_code=422, detail="The parent clause must belong to this analysis.")
+    parent_by_clause = {item.id: item.parent_clause_id for item in clauses}
+    events = session.scalars(
+        select(ContractClauseReviewEvent)
+        .where(ContractClauseReviewEvent.analysis_id == analysis_id)
+        .order_by(ContractClauseReviewEvent.id)
+    ).all()
+    for event in events:
+        if "parent_clause_id" in event.corrections:
+            parent_by_clause[event.clause_id] = event.corrections["parent_clause_id"]
+    parent_by_clause[clause.id] = parent_clause_id
+    visited = {clause.id}
+    ancestor_id = parent_clause_id
+    while ancestor_id is not None:
+        if ancestor_id in visited:
+            raise HTTPException(status_code=422, detail="The corrected hierarchy cannot contain a cycle.")
+        visited.add(ancestor_id)
+        ancestor_id = parent_by_clause.get(ancestor_id)
+
+
+def _clause_review_read(
+    session: Session,
+    contract_id: int,
+    version: ContractVersion,
+    clause: ContractClause,
+    analysis: ContractVersionClauseAnalysis,
+) -> ContractClauseReviewRead:
+    history = list(
+        session.scalars(
+            select(ContractClauseReviewEvent)
+            .where(ContractClauseReviewEvent.clause_id == clause.id)
+            .order_by(ContractClauseReviewEvent.id)
+        ).all()
+    )
+    return _clause_review_payload(
+        contract_id,
+        version,
+        clause,
+        analysis,
+        history,
+        is_current=_analysis_is_current(analysis, version.current_extraction_id),
+    )
+
+
+def _clause_review_payload(
+    contract_id: int,
+    version: ContractVersion,
+    clause: ContractClause,
+    analysis: ContractVersionClauseAnalysis,
+    history: list[ContractClauseReviewEvent],
+    *,
+    is_current: bool,
+) -> ContractClauseReviewRead:
+    corrections: dict[str, object] = {}
+    for event in history:
+        corrections.update(event.corrections)
+    return ContractClauseReviewRead(
+        contract_id=contract_id,
+        version_id=version.id,
+        clause_id=clause.id,
+        analysis_id=analysis.id,
+        is_current=is_current,
+        review_status=history[-1].review_status if history else None,
+        corrections=corrections,
+        history=[ContractClauseReviewEventRead.model_validate(item) for item in history],
+    )
+
+
 def _clause_status_read(
     session: Session,
     contract_id: int,
@@ -1362,13 +1644,29 @@ def _clause_status_read(
             .options(
                 selectinload(ContractVersionClauseAnalysis.clauses)
                 .selectinload(ContractClause.source_spans)
-                .selectinload(ContractClauseSourceSpan.source_block)
+                .selectinload(ContractClauseSourceSpan.source_block),
+                selectinload(ContractVersionClauseAnalysis.source_extraction)
+                .selectinload(ContractVersionExtraction.blocks),
             )
             .where(ContractVersionClauseAnalysis.contract_version_id == version.id)
             .order_by(ContractVersionClauseAnalysis.id.desc())
         ).all()
     )
-    latest = analyses[0] if analyses else None
+    history_reads = []
+    for item in analyses:
+        history_read = ContractVersionClauseAnalysisRead.model_validate(item)
+        if item.source_extraction is not None:
+            history_coverage = assess_source_coverage(
+                item.source_extraction.blocks, item.clauses
+            )
+            history_read = history_read.model_copy(
+                update=_source_coverage_read_fields(history_coverage)
+            )
+        history_reads.append(history_read)
+    extraction_analyses = [
+        item for item in analyses if item.source_extraction_id == extraction.id
+    ]
+    latest = extraction_analyses[0] if extraction_analyses else None
     if latest is not None and _result_is_stale(latest.started_at, extraction.extracted_at):
         latest = None
     current = next(
@@ -1387,29 +1685,7 @@ def _clause_status_read(
         current_read = ContractVersionClauseAnalysisRead.model_validate(current)
         coverage = assess_source_coverage(extraction.blocks, current.clauses)
         current_read = current_read.model_copy(
-            update={
-                "source_coverage_status": coverage.status,
-                "source_coverage_errors": list(coverage.errors),
-                "source_coverage": [
-                    ContractSourceBlockCoverageRead(
-                        source_block_id=item.source_block_id,
-                        block_index=item.block_index,
-                        page_number=item.page_number,
-                        text_length=item.text_length,
-                        represented_ranges=[
-                            ContractSourceCoverageRangeRead(**vars(value))
-                            for value in item.represented_ranges
-                        ],
-                        unassigned_ranges=[
-                            ContractSourceCoverageRangeRead(**vars(value))
-                            for value in item.unassigned_ranges
-                        ],
-                        uncovered_ranges=list(item.uncovered_ranges),
-                        uncovered_non_whitespace_char_count=item.uncovered_non_whitespace_char_count,
-                    )
-                    for item in coverage.blocks
-                ],
-            }
+            update=_source_coverage_read_fields(coverage)
         )
     return ContractVersionClauseStatusRead(
         contract_id=contract_id,
@@ -1419,7 +1695,56 @@ def _clause_status_read(
         latest_attempt_id=latest.id if latest is not None else None,
         failure_detail=latest.failure_detail if latest is not None else None,
         current_analysis=current_read,
+        analysis_history=history_reads,
     )
+
+
+def _source_coverage_read_fields(coverage) -> dict[str, object]:
+    return {
+        "source_coverage_status": coverage.status,
+        "source_coverage_errors": list(coverage.errors),
+        "source_coverage": [
+            ContractSourceBlockCoverageRead(
+                source_block_id=item.source_block_id,
+                block_index=item.block_index,
+                page_number=item.page_number,
+                text_length=item.text_length,
+                represented_ranges=[
+                    ContractSourceCoverageRangeRead(**vars(value))
+                    for value in item.represented_ranges
+                ],
+                unassigned_ranges=[
+                    ContractSourceCoverageRangeRead(**vars(value))
+                    for value in item.unassigned_ranges
+                ],
+                uncovered_ranges=list(item.uncovered_ranges),
+                uncovered_non_whitespace_char_count=item.uncovered_non_whitespace_char_count,
+            )
+            for item in coverage.blocks
+        ],
+    }
+
+
+def _apply_clause_enrichment(
+    analysis: ContractVersionClauseAnalysis,
+    clauses: list[ContractClause],
+    elements: Sequence[ContractStructureElement],
+) -> None:
+    enrichment = enrich_clauses(clauses, elements)
+    by_id = {clause.id: clause for clause in clauses}
+    if len(enrichment) != len(by_id) or any(item.clause_id not in by_id for item in enrichment):
+        raise ValueError("Clause enrichment returned incomplete clause references.")
+    for item in enrichment:
+        clause = by_id[item.clause_id]
+        clause.parent_clause_id = item.parent_clause_id
+        clause.hierarchy_level = item.hierarchy_level
+        clause.category = item.category.value
+        clause.classification_status = item.classification_status
+        clause.classification_confidence = item.classification_confidence
+        clause.classification_rule = item.classification_rule
+        clause.classification_evidence = item.classification_evidence
+    analysis.classification_ruleset_version = CLAUSE_INTELLIGENCE_RULESET_VERSION
+    analysis.classified_at = datetime.now(UTC)
 
 
 def _completed_version_extraction(

@@ -22,6 +22,7 @@ from app.models import (
     Client,
     Contract,
     ContractClause,
+    ContractClauseReviewEvent,
     ContractStatus,
     ContractExtractionBlock,
     ContractNormalizedBlock,
@@ -2025,7 +2026,11 @@ def test_clause_failed_retry_keeps_previous_success_and_get_reports_both(api, mo
     version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
     endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
     assert client.post(f"{endpoint}/process").status_code == 200
-    successful = client.post(f"{endpoint}/clauses").json()["current_analysis"]
+    successful_state = client.post(f"{endpoint}/clauses").json()
+    successful = successful_state["current_analysis"]
+    assert successful["classification_ruleset_version"] is not None
+    assert successful["classified_at"] is not None
+    assert successful_state["analysis_history"][0]["id"] == successful["id"]
 
     def fail_segmentation(*_args, **_kwargs):
         raise RuntimeError("internal storage path must not be disclosed")
@@ -2038,6 +2043,7 @@ def test_clause_failed_retry_keeps_previous_success_and_get_reports_both(api, mo
     assert state["status"] == "failed"
     assert state["current_analysis"]["id"] == successful["id"]
     assert state["current_analysis"]["clauses"] == successful["clauses"]
+    assert [item["status"] for item in state["analysis_history"]] == ["failed", "completed"]
 
     with factory() as session:
         analyses = list(
@@ -2167,6 +2173,9 @@ def test_successful_reextraction_supersedes_clause_results_and_preserves_history
     state = client.get(f"{endpoint}/clauses").json()
     assert state["status"] == "pending"
     assert state["current_analysis"] is None
+    assert state["analysis_history"][0]["id"] == first["id"]
+    assert state["analysis_history"][0]["status"] == "superseded"
+    assert state["analysis_history"][0]["source_coverage_status"] != "invalid"
     with factory() as session:
         historical = session.get(ContractVersionClauseAnalysis, first["id"])
         assert historical is not None
@@ -2256,3 +2265,132 @@ def test_clause_classification_requires_segmentation_and_retries_deterministical
         assert analysis is not None
         assert analysis.classification_ruleset_version is not None
         assert all(clause.source_spans for clause in analysis.clauses)
+
+
+def test_lawyer_clause_reviews_are_append_only_version_scoped_and_current_only(api):
+    client, factory, storage_root = api
+    contents = pdf_bytes_with_text(
+        [
+            "1. PAYMENT",
+            "Customer will pay each undisputed invoice within thirty days.",
+            "1.1 Late fees",
+            "Overdue amounts accrue interest at one percent per month.",
+            "2. NOTICES",
+            "Notices must be delivered in writing.",
+        ]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    first_version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{first_version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    analysis_response = client.post(f"{endpoint}/clauses")
+    assert analysis_response.status_code == 200, analysis_response.text
+    analysis = analysis_response.json()["current_analysis"]
+    clauses = [item for item in analysis["clauses"] if item["segment_type"] == "clause"]
+    assert len(clauses) >= 2
+    target, nested = clauses[0], clauses[1]
+    original = {
+        "category": target["category"],
+        "heading": target["heading"],
+        "text": target["text"],
+        "source_spans": target["source_spans"],
+    }
+    reviews_url = f"{endpoint}/clauses/{target['id']}/reviews"
+    empty = client.get(reviews_url)
+    assert empty.status_code == 200
+    assert empty.json()["is_current"] is True
+    assert empty.json()["review_status"] is None
+
+    marked_reviewed = client.post(reviews_url, json={"review_status": "reviewed"})
+    assert marked_reviewed.status_code == 200
+    assert marked_reviewed.json()["corrections"] == {}
+    assert marked_reviewed.json()["history"][0]["changed_fields"] == ["review_status"]
+
+    saved = client.post(
+        reviews_url,
+        json={
+            "review_status": "reviewed",
+            "category": "Termination",
+            "heading": "Corrected payment heading",
+            "parent_clause_id": None,
+            "corrected_text": "Lawyer-reviewed representation of this provision.",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["corrections"]["category"] == "Termination"
+    assert saved.json()["corrections"]["corrected_text"].startswith("Lawyer-reviewed")
+    assert set(saved.json()["history"][1]["changed_fields"]) == {
+        "category", "heading", "corrected_text"
+    }
+
+    second = client.post(
+        reviews_url,
+        json={"review_status": "needs_review", "heading": None},
+    )
+    assert second.status_code == 200
+    assert second.json()["review_status"] == "needs_review"
+    assert second.json()["corrections"]["category"] == "Termination"
+    assert second.json()["corrections"]["heading"] is None
+    assert len(second.json()["history"]) == 3
+
+    # Corrected hierarchy is scoped to the analysis and cycle checked.
+    invalid_parent = client.post(
+        f"{endpoint}/clauses/{nested['id']}/reviews",
+        json={"review_status": "reviewed", "parent_clause_id": 999999},
+    )
+    assert invalid_parent.status_code == 422
+    assert client.post(
+        f"{endpoint}/clauses/{nested['id']}/reviews",
+        json={"review_status": "reviewed", "parent_clause_id": target["id"]},
+    ).status_code == 200
+    cycle = client.post(
+        f"{endpoint}/clauses/{target['id']}/reviews",
+        json={"review_status": "reviewed", "parent_clause_id": nested["id"]},
+    )
+    assert cycle.status_code == 422
+
+    with factory() as session:
+        stored = session.get(ContractClause, target["id"])
+        assert stored is not None
+        assert stored.category == original["category"]
+        assert stored.heading == original["heading"]
+        assert stored.text == original["text"]
+        assert [
+            (span.source_block_id, span.start_char, span.end_char)
+            for span in stored.source_spans
+        ] == [
+            (span["source_block_id"], span["start_char"], span["end_char"])
+            for span in original["source_spans"]
+        ]
+        assert session.scalar(select(func.count()).select_from(ContractClauseReviewEvent)) == 4
+
+    # An id from this version cannot be read through another version endpoint.
+    other_response = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        files={"file": ("agreement-v2.pdf", contents, "application/pdf")},
+    )
+    assert other_response.status_code == 201
+    other_version = other_response.json()
+    other_endpoint = f"/api/contracts/{contract['id']}/versions/{other_version['id']}"
+    assert client.post(f"{other_endpoint}/process").status_code == 200
+    assert client.get(f"{other_endpoint}/clauses/{target['id']}/reviews").status_code == 404
+
+    path = stored_path_for(factory, storage_root, first_version["id"])
+    with factory() as session:
+        stored_version = session.get(ContractVersion, first_version["id"])
+        assert stored_version is not None
+        stored_version.processing_status = DocumentProcessingStatus.FAILED
+        session.commit()
+    path.write_bytes(pdf_bytes_with_text(["1. NOTICES", "Send every notice to the address below."]))
+    assert client.post(f"{endpoint}/process").status_code == 200
+    historical = client.get(reviews_url)
+    assert historical.status_code == 200
+    assert historical.json()["is_current"] is False
+    rejected = client.post(
+        reviews_url,
+        json={"review_status": "reviewed", "heading": "Must not be saved"},
+    )
+    assert rejected.status_code == 409
+    after_rejection = client.get(reviews_url).json()
+    assert len(after_rejection["history"]) == 3
+    assert after_rejection["corrections"]["heading"] is None

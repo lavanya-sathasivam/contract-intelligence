@@ -7,7 +7,9 @@ from pydantic import model_validator
 
 from app.models.contract import (
     ClauseAnalysisStatus,
+    ClauseCategory,
     ClauseClassificationStatus,
+    ClauseReviewStatus,
     ClauseSegmentType,
     ContractStatus,
     DocumentProcessingStatus,
@@ -123,6 +125,48 @@ class ContractVersionClauseStatusRead(BaseModel):
     latest_attempt_id: int | None
     failure_detail: str | None
     current_analysis: ContractVersionClauseAnalysisRead | None
+    analysis_history: list[ContractVersionClauseAnalysisRead] = Field(default_factory=list)
+
+
+class ContractClauseReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_status: ClauseReviewStatus
+    category: ClauseCategory | None = None
+    heading: str | None = Field(default=None, max_length=500)
+    parent_clause_id: int | None = Field(default=None, ge=1)
+    corrected_text: str | None = Field(default=None, max_length=2_000_000)
+
+
+class ContractClauseReviewEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    clause_id: int
+    analysis_id: int
+    review_status: ClauseReviewStatus
+    corrections: dict[str, object]
+    changed_fields: list[str]
+    created_at: datetime
+
+
+class ContractClauseReviewRead(BaseModel):
+    contract_id: int
+    version_id: int
+    clause_id: int
+    analysis_id: int
+    is_current: bool
+    review_status: ClauseReviewStatus | None
+    corrections: dict[str, object]
+    history: list[ContractClauseReviewEventRead]
+
+
+class ContractVersionClauseReviewsRead(BaseModel):
+    contract_id: int
+    version_id: int
+    analysis_id: int | None
+    is_current: bool
+    clauses: list[ContractClauseReviewRead]
 
 
 NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]

@@ -1,5 +1,8 @@
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from threading import Event
 import uuid
 from io import BytesIO
 from pathlib import Path
@@ -7,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import make_url
@@ -16,12 +20,18 @@ from app.config import Settings
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.main import app
+from app import routes as api_routes
 from app.models import (
     ClauseAnalysisStatus,
+    Contract,
+    ContractExtractionBlock,
+    ContractStatus,
     ContractVersion,
     ContractVersionClauseAnalysis,
+    ContractVersionExtraction,
     ContractVersionStructure,
     DocumentProcessingStatus,
+    ExtractionBlockType,
 )
 from app.storage import LocalDocumentStorage
 
@@ -260,8 +270,26 @@ def test_postgres_clause_provenance_ownership_and_history(postgres_api):
     first_analysis_response = client.post(f"{endpoint}/clauses")
     assert first_analysis_response.status_code == 200
     first_analysis_id = first_analysis_response.json()["current_analysis"]["id"]
+    assert first_analysis_response.json()["current_analysis"]["classification_ruleset_version"]
+    assert first_analysis_response.json()["current_analysis"]["classified_at"]
+    assert len(first_analysis_response.json()["analysis_history"]) == 1
     first_extraction_id = first_analysis_response.json()["source_extraction_id"]
-
+    first_clause_id = first_analysis_response.json()["current_analysis"]["clauses"][0]["id"]
+    first_review_url = f"{endpoint}/clauses/{first_clause_id}/reviews"
+    first_review = client.post(
+        first_review_url,
+        json={"review_status": "reviewed", "corrected_text": "Reviewed in PostgreSQL."},
+    )
+    assert first_review.status_code == 200, first_review.text
+    assert first_review.json()["history"][0]["corrections"]["corrected_text"] == "Reviewed in PostgreSQL."
+    review_summary = client.get(
+        f"{endpoint}/clauses/reviews", params={"analysis_id": first_analysis_id}
+    )
+    assert review_summary.status_code == 200
+    assert review_summary.json()["is_current"] is True
+    assert next(
+        item for item in review_summary.json()["clauses"] if item["clause_id"] == first_clause_id
+    )["review_status"] == "reviewed"
     # Create a second extraction and structure for the same version. Historical
     # analysis rows and their old structure provenance must remain intact.
     session = next(app.dependency_overrides[get_db]())
@@ -277,6 +305,8 @@ def test_postgres_clause_provenance_ownership_and_history(postgres_api):
     assert second_analysis_response.status_code == 200
     second_analysis = second_analysis_response.json()["current_analysis"]
     assert second_analysis["source_extraction_id"] != first_extraction_id
+    assert second_analysis_response.json()["analysis_history"][0]["status"] == "completed"
+    assert second_analysis_response.json()["analysis_history"][1]["status"] == "superseded"
     first_structure_id = session.scalar(
         select(ContractVersionStructure.id).where(
             ContractVersionStructure.contract_version_id == version_id,
@@ -296,7 +326,19 @@ def test_postgres_clause_provenance_ownership_and_history(postgres_api):
     assert first_analysis.status is ClauseAnalysisStatus.SUPERSEDED
     assert first_analysis.source_structure_id == first_structure_id
     assert first_analysis.clauses[0].source_spans
-
+    historical_review = client.get(first_review_url)
+    assert historical_review.status_code == 200
+    assert historical_review.json()["is_current"] is False
+    assert historical_review.json()["corrections"]["corrected_text"] == "Reviewed in PostgreSQL."
+    old_review_summary = client.get(
+        f"{endpoint}/clauses/reviews", params={"analysis_id": first_analysis_id}
+    )
+    assert old_review_summary.status_code == 200
+    assert old_review_summary.json()["is_current"] is False
+    assert client.post(
+        first_review_url,
+        json={"review_status": "reviewed", "corrected_text": "Historical edits are blocked."},
+    ).status_code == 409
     other_version = session.get(ContractVersion, other_version_id)
     foreign_extraction_id = other_version.current_extraction_id
     session.execute(
@@ -331,3 +373,92 @@ def test_postgres_clause_provenance_ownership_and_history(postgres_api):
     assert client.get(f"/api/contracts/{contract_id}/versions/{version_id}/clauses").json()[
         "current_analysis"
     ]["id"] == second_analysis["id"]
+
+
+@pytest.mark.postgres_integration
+def test_postgres_concurrent_analysis_requests_do_not_create_duplicate_runs(
+    postgres_api, monkeypatch
+):
+    _client, _storage_root, _client_name = postgres_api
+    database_url = Settings(_env_file=Path(__file__).resolve().parents[1] / ".env").database_url
+    engine = create_engine(database_url, pool_size=3, max_overflow=0)
+    factory = sessionmaker(engine, class_=Session, autoflush=False, expire_on_commit=False)
+    now = datetime.now(UTC)
+    with factory() as session:
+        contract = Contract(title=f"Concurrency {uuid.uuid4()}", status=ContractStatus.DRAFT)
+        version = ContractVersion(
+            contract=contract,
+            version_number=1,
+            original_filename="agreement.pdf",
+            storage_key=f"integration/{uuid.uuid4()}.pdf",
+            content_type="application/pdf",
+            file_size=1,
+            sha256="0" * 64,
+            processing_status=DocumentProcessingStatus.COMPLETED,
+            processing_completed_at=now,
+        )
+        extraction = ContractVersionExtraction(extracted_at=now)
+        extraction.blocks.append(
+            ContractExtractionBlock(
+                block_index=0,
+                block_type=ExtractionBlockType.PAGE,
+                page_number=1,
+                text="1. PAYMENT\nFees are due within thirty days.",
+            )
+        )
+        version.extractions.append(extraction)
+        version.current_extraction = extraction
+        session.add(contract)
+        session.commit()
+        contract_id, version_id = contract.id, version.id
+
+    segmentation_entered = Event()
+    release_segmentation = Event()
+    original_segmenter = api_routes.identify_clause_segments
+
+    def pause_first_request(*args, **kwargs):
+        segmentation_entered.set()
+        assert release_segmentation.wait(10), "Timed out waiting to release first analysis request."
+        return original_segmenter(*args, **kwargs)
+
+    monkeypatch.setattr(api_routes, "identify_clause_segments", pause_first_request)
+
+    def start_analysis():
+        with factory() as session:
+            try:
+                return api_routes.identify_contract_version_clauses(
+                    contract_id, version_id, session, False
+                )
+            except HTTPException as error:
+                return error.status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_request = executor.submit(start_analysis)
+            assert segmentation_entered.wait(10), "First analysis request did not start segmentation."
+            second_result = executor.submit(start_analysis).result(timeout=10)
+            assert second_result == 409
+            release_segmentation.set()
+            first_result = first_request.result(timeout=20)
+        assert first_result.status.value == "completed"
+        with factory() as session:
+            analyses = list(
+                session.scalars(
+                    select(ContractVersionClauseAnalysis).where(
+                        ContractVersionClauseAnalysis.contract_version_id == version_id
+                    )
+                ).all()
+            )
+            assert len(analyses) == 1
+            assert analyses[0].status is ClauseAnalysisStatus.COMPLETED
+    finally:
+        release_segmentation.set()
+        with factory() as session:
+            version = session.get(ContractVersion, version_id)
+            contract = session.get(Contract, contract_id)
+            if version is not None:
+                session.delete(version)
+            if contract is not None:
+                session.delete(contract)
+            session.commit()
+        engine.dispose()

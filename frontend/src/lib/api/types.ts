@@ -170,6 +170,134 @@ export interface ContractVersionQualityAssessmentRead {
   warnings: ContractQualityWarningRead[];
 }
 
+export type ClauseAnalysisStatus =
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed"
+  | "superseded";
+
+export type ClauseClassificationStatus = "classified" | "unclassified";
+export type ClauseSegmentType = "clause" | "unassigned";
+export type ClauseReviewStatus = "reviewed" | "needs_review";
+
+export interface ContractClauseSourceSpanRead {
+  id: number;
+  source_block_id: number;
+  span_order: number;
+  start_char: number;
+  end_char: number;
+  page_number: number | null;
+}
+
+export interface ContractClauseRead {
+  id: number;
+  parent_clause_id: number | null;
+  source_order: number;
+  hierarchy_level: number;
+  clause_number: string | null;
+  heading: string | null;
+  text: string;
+  category: string | null;
+  classification_rule: string | null;
+  classification_evidence: string | null;
+  boundary_rule: string | null;
+  boundary_evidence: string | null;
+  boundary_uncertainty_reason: string | null;
+  boundary_confidence: number;
+  classification_confidence: number | null;
+  uncertain: boolean;
+  classification_status: ClauseClassificationStatus;
+  segment_type: ClauseSegmentType;
+  source_spans: ContractClauseSourceSpanRead[];
+}
+
+export interface ContractSourceCoverageRangeRead {
+  start_char: number;
+  end_char: number;
+  clause_id: number | null;
+  source_order: number | null;
+  segment_type: ClauseSegmentType | null;
+}
+
+export interface ContractSourceBlockCoverageRead {
+  source_block_id: number;
+  block_index: number;
+  page_number: number | null;
+  text_length: number;
+  represented_ranges: ContractSourceCoverageRangeRead[];
+  unassigned_ranges: ContractSourceCoverageRangeRead[];
+  uncovered_ranges: [number, number][];
+  uncovered_non_whitespace_char_count: number;
+}
+
+export interface ContractVersionClauseAnalysisRead {
+  id: number;
+  contract_version_id: number;
+  source_extraction_id: number;
+  source_structure_id: number | null;
+  source_normalization_id: number | null;
+  ruleset_version: string;
+  status: ClauseAnalysisStatus;
+  started_at: string;
+  completed_at: string | null;
+  failure_detail: string | null;
+  classification_ruleset_version: string | null;
+  classified_at: string | null;
+  clauses: ContractClauseRead[];
+  source_coverage_status: string;
+  source_coverage_errors: string[];
+  source_coverage: ContractSourceBlockCoverageRead[];
+}
+
+export interface ContractVersionClauseStatusRead {
+  contract_id: number;
+  version_id: number;
+  source_extraction_id: number;
+  status: ClauseAnalysisStatus;
+  latest_attempt_id: number | null;
+  failure_detail: string | null;
+  current_analysis: ContractVersionClauseAnalysisRead | null;
+  analysis_history: ContractVersionClauseAnalysisRead[];
+}
+
+export interface ContractClauseReviewEventRead {
+  id: number;
+  clause_id: number;
+  analysis_id: number;
+  review_status: ClauseReviewStatus;
+  corrections: Record<string, string | number | null>;
+  changed_fields: string[];
+  created_at: string;
+}
+
+export interface ContractClauseReviewRead {
+  contract_id: number;
+  version_id: number;
+  clause_id: number;
+  analysis_id: number;
+  is_current: boolean;
+  review_status: ClauseReviewStatus | null;
+  corrections: Record<string, string | number | null>;
+  history: ContractClauseReviewEventRead[];
+}
+
+export interface ContractVersionClauseReviewsRead {
+  contract_id: number;
+  version_id: number;
+  analysis_id: number | null;
+  is_current: boolean;
+  clauses: ContractClauseReviewRead[];
+}
+
+export interface ContractClauseReviewInput {
+  review_status: ClauseReviewStatus;
+  category?: string | null;
+  heading?: string | null;
+  parent_clause_id?: number | null;
+  corrected_text?: string | null;
+}
+
 export type SuggestionStatus = "suggested" | "unavailable" | "ambiguous";
 
 export interface TextFieldSuggestion {
