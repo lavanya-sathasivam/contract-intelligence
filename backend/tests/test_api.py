@@ -20,9 +20,12 @@ from app.models import (
     Client,
     Contract,
     ContractExtractionBlock,
+    ContractStructureElement,
     ContractVersion,
     ContractVersionExtraction,
+    ContractVersionStructure,
     DocumentProcessingStatus,
+    StructureRecognitionStatus,
     Tag,
 )
 from app.storage import LocalDocumentStorage
@@ -78,6 +81,49 @@ def docx_bytes_with_table() -> bytes:
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
         )
         archive.writestr("word/document.xml", document)
+    return output.getvalue()
+
+
+def docx_bytes_with_structure() -> bytes:
+    document = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main"><w:body>'
+        '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>'
+        "<w:r><w:t>Agreement Title</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        "<w:r><w:t>1. Payment Terms</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Payment must be made within thirty days.</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'
+        "<w:r><w:t>1.1 Due Date</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/>'
+        '<w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>First bullet</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Table cell</w:t></w:r>"
+        "</w:p></w:tc></w:tr></w:tbl>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/>'
+        '<w:numId w:val="2"/></w:numPr></w:pPr>'
+        "<w:r><w:t>First numbered item</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    numbering = (
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main">'
+        '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+        '<w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>'
+        '<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">'
+        '<w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>'
+        '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+        '<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>'
+        "</w:numbering>"
+    )
+    output = BytesIO()
+    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        archive.writestr("word/document.xml", document)
+        archive.writestr("word/numbering.xml", numbering)
     return output.getvalue()
 
 
@@ -1098,3 +1144,339 @@ def test_processing_records_storage_access_failure_without_exposing_location(api
     assert client.get(f"/api/contracts/{contract_id}/versions").json()[0][
         "processing_status"
     ] == "failed"
+
+
+def test_pdf_structure_preserves_page_order_and_recognizes_sections(api):
+    client, _, storage_root = api
+    contents = pdf_bytes_with_pages(
+        [
+            [
+                "MASTER SERVICES AGREEMENT",
+                "SECTION 1: GENERAL TERMS",
+                "These terms apply to the parties under this agreement.",
+            ],
+            ["1.1 Scope", "This section applies to all listed services."],
+        ]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    extraction_before = client.get(f"{endpoint}/extraction").json()
+
+    recognized = client.post(f"{endpoint}/structure")
+
+    assert recognized.status_code == 200
+    result = recognized.json()
+    elements = result["elements"]
+    assert result["contract_id"] == contract["id"]
+    assert result["version_id"] == version["id"]
+    assert result["source_extraction_id"] > 0
+    assert result["status"] == "completed"
+    assert [element["page_number"] for element in elements] == [1, 1, 1, 2, 2]
+    assert [element["block_order"] for element in elements] == [0, 0, 0, 1, 1]
+    assert [element["element_order"] for element in elements] == [0, 1, 2, 0, 1]
+    assert [element["element_type"] for element in elements] == [
+        "title",
+        "section",
+        "paragraph",
+        "subsection",
+        "paragraph",
+    ]
+    assert [element["section_number"] for element in elements] == [
+        None,
+        "1",
+        None,
+        "1.1",
+        None,
+    ]
+    assert elements[1]["parent_id"] == elements[0]["id"]
+    assert elements[2]["parent_id"] == elements[1]["id"]
+    assert elements[3]["parent_id"] == elements[1]["id"]
+    assert all(0 <= element["confidence"] <= 1 for element in elements)
+    assert [element["uncertain"] for element in elements] == [
+        True,
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert client.get(f"{endpoint}/structure").json() == result
+    assert client.get(f"{endpoint}/extraction").json()["blocks"] == extraction_before[
+        "blocks"
+    ]
+    downloaded = client.get(
+        f"/api/contracts/{contract['id']}/versions/{version['id']}/download"
+    )
+    assert downloaded.content == contents
+    assert len(list((storage_root / "contracts" / str(contract["id"])).iterdir())) == 1
+
+
+def test_docx_structure_uses_styles_lists_tables_and_reading_order(api):
+    client, factory, _ = api
+    contents = docx_bytes_with_structure()
+    contract = upload_contract(
+        client,
+        filename="structured.docx",
+        contents=contents,
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    extraction = client.get(f"{endpoint}/extraction").json()
+    assert [block["paragraph_style"] for block in extraction["blocks"]] == [
+        "Title",
+        "Heading1",
+        None,
+        "Heading2",
+        None,
+        None,
+        None,
+    ]
+    assert [block["list_format"] for block in extraction["blocks"]] == [
+        None,
+        None,
+        None,
+        None,
+        "bullet",
+        None,
+        "decimal",
+    ]
+    assert extraction["blocks"][4]["list_level"] == 0
+
+    pending = client.get(f"{endpoint}/structure")
+    assert pending.status_code == 200
+    assert pending.json()["status"] == "pending"
+    assert pending.json()["source_extraction_id"] > 0
+
+    first_result = client.post(f"{endpoint}/structure")
+
+    assert first_result.status_code == 200
+    result = first_result.json()
+    elements = result["elements"]
+    assert [element["element_type"] for element in elements] == [
+        "title",
+        "section",
+        "paragraph",
+        "subsection",
+        "bulleted_list",
+        "table",
+        "numbered_list",
+    ]
+    assert [element["text"] for element in elements] == [
+        "Agreement Title",
+        "1. Payment Terms",
+        "Payment must be made within thirty days.",
+        "1.1 Due Date",
+        "First bullet",
+        "Table cell",
+        "First numbered item",
+    ]
+    assert [element["block_order"] for element in elements] == list(range(7))
+    assert elements[1]["parent_id"] == elements[0]["id"]
+    assert elements[2]["parent_id"] == elements[1]["id"]
+    assert elements[3]["parent_id"] == elements[1]["id"]
+    assert elements[4]["parent_id"] == elements[3]["id"]
+    assert elements[5]["parent_id"] == elements[3]["id"]
+    assert elements[6]["parent_id"] == elements[3]["id"]
+    assert all(element["page_number"] is None for element in elements)
+
+    repeated = client.post(f"{endpoint}/structure")
+
+    assert repeated.status_code == 200
+    assert [element["id"] for element in repeated.json()["elements"]] == [
+        element["id"] for element in elements
+    ]
+    with factory() as session:
+        structure_id = session.scalar(
+            select(ContractVersionStructure.id).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        )
+        assert structure_id is not None
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionStructure).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count()).select_from(ContractStructureElement).where(
+                ContractStructureElement.structure_id == structure_id
+            )
+        ) == 7
+
+
+def test_structure_is_version_specific_for_historical_contract_versions(api):
+    client, _, _ = api
+    contract = upload_contract(
+        client,
+        contents=pdf_bytes_with_text(["FIRST VERSION CONTENT"]),
+    ).json()
+    first_version = client.get(
+        f"/api/contracts/{contract['id']}/versions"
+    ).json()[0]
+    second_upload = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        files={
+            "file": (
+                "second.docx",
+                docx_bytes_with_structure(),
+                "application/octet-stream",
+            )
+        },
+    )
+    assert second_upload.status_code == 201
+    second_version = second_upload.json()
+
+    first_endpoint = (
+        f"/api/contracts/{contract['id']}/versions/{first_version['id']}"
+    )
+    second_endpoint = (
+        f"/api/contracts/{contract['id']}/versions/{second_version['id']}"
+    )
+    for endpoint in (first_endpoint, second_endpoint):
+        assert client.post(f"{endpoint}/process").status_code == 200
+        assert client.post(f"{endpoint}/structure").status_code == 200
+
+    first_structure = client.get(f"{first_endpoint}/structure").json()
+    second_structure = client.get(f"{second_endpoint}/structure").json()
+    assert first_structure["version_id"] == first_version["id"]
+    assert second_structure["version_id"] == second_version["id"]
+    assert first_structure["source_extraction_id"] != second_structure[
+        "source_extraction_id"
+    ]
+    assert first_structure["elements"][0]["text"].strip() == "FIRST VERSION CONTENT"
+    assert second_structure["elements"][0]["text"] == "Agreement Title"
+
+
+def test_structure_retry_preserves_previous_result_until_success(api):
+    client, factory, _ = api
+    contents = pdf_bytes_with_text(
+        ["MASTER SERVICES AGREEMENT", "Initial paragraph text."]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    initial = client.post(f"{endpoint}/structure").json()
+    initial_elements = initial["elements"]
+
+    with factory() as session:
+        structure = session.scalar(
+            select(ContractVersionStructure).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        )
+        block = session.scalar(
+            select(ContractExtractionBlock)
+            .join(ContractVersionExtraction)
+            .where(ContractVersionExtraction.contract_version_id == version["id"])
+        )
+        assert structure is not None and block is not None
+        original_block_text = block.text
+        structure.status = StructureRecognitionStatus.FAILED
+        structure.error = "Previous attempt failed."
+        block.text = " \n"
+        session.commit()
+
+    failed_retry = client.post(f"{endpoint}/structure")
+    assert failed_retry.status_code == 422
+    assert failed_retry.json()["detail"] == "No readable extraction blocks are available."
+    assert client.get(f"{endpoint}/structure").status_code == 422
+    with factory() as session:
+        structure = session.scalar(
+            select(ContractVersionStructure).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        )
+        assert structure is not None
+        assert structure.status is StructureRecognitionStatus.FAILED
+        assert len(structure.elements) == len(initial_elements)
+        assert [element.text for element in structure.elements] == [
+            element["text"] for element in initial_elements
+        ]
+        block = session.scalar(
+            select(ContractExtractionBlock)
+            .join(ContractVersionExtraction)
+            .where(ContractVersionExtraction.contract_version_id == version["id"])
+        )
+        assert block is not None
+        block.text = original_block_text
+        session.commit()
+
+    successful_retry = client.post(f"{endpoint}/structure")
+    assert successful_retry.status_code == 200
+    assert successful_retry.json()["status"] == "completed"
+    assert [element["text"] for element in successful_retry.json()["elements"]] == [
+        element["text"] for element in initial_elements
+    ]
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionStructure).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count())
+            .select_from(ContractStructureElement)
+            .join(ContractVersionStructure)
+            .where(ContractVersionStructure.contract_version_id == version["id"])
+        ) == len(initial_elements)
+
+
+def test_structure_reports_missing_extraction_invalid_references_and_uncertainty(api):
+    client, _, _ = api
+    contract = upload_contract(client, contents=pdf_bytes_with_text(["short"])).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/structure").status_code == 409
+    assert client.get(f"{endpoint}/structure").status_code == 409
+    assert client.post(
+        f"/api/contracts/9999/versions/{version['id']}/structure"
+    ).status_code == 404
+    other_contract = upload_contract(client).json()
+    assert client.get(
+        f"/api/contracts/{other_contract['id']}/versions/{version['id']}/structure"
+    ).status_code == 404
+
+    assert client.post(f"{endpoint}/process").status_code == 200
+    recognized = client.post(f"{endpoint}/structure")
+
+    assert recognized.status_code == 200
+    [element] = recognized.json()["elements"]
+    assert element["element_type"] == "unclassified"
+    assert element["uncertain"] is True
+    assert client.get(f"{endpoint}/structure").status_code == 200
+
+
+def test_structure_reports_processing_and_failed_extraction_states(api):
+    client, factory, _ = api
+    contract = upload_contract(client).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.PROCESSING
+        session.commit()
+
+    for response in (
+        client.post(f"{endpoint}/structure"),
+        client.get(f"{endpoint}/structure"),
+    ):
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Document extraction is in progress."
+
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.FAILED
+        row.processing_error = "The source document could not be read."
+        session.commit()
+
+    for response in (
+        client.post(f"{endpoint}/structure"),
+        client.get(f"{endpoint}/structure"),
+    ):
+        assert response.status_code == 422
+        assert response.json()["detail"] == "The source document could not be read."

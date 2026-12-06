@@ -12,16 +12,23 @@ from sqlalchemy.orm import Session, selectinload
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.document_extraction import DocumentExtractionError, extract_document
+from app.document_structure import (
+    StructureRecognitionError,
+    recognize_document_structure,
+)
 from app.metadata_suggestions import extract_document_text, suggest_metadata
 from app.models import (
     Category,
     Client,
     Contract,
     ContractExtractionBlock,
+    ContractStructureElement,
     ContractStatus,
     ContractVersion,
     ContractVersionExtraction,
+    ContractVersionStructure,
     DocumentProcessingStatus,
+    StructureRecognitionStatus,
     Tag,
 )
 from app.schemas import (
@@ -37,6 +44,8 @@ from app.schemas import (
     ContractUpdate,
     ContractVersionExtractionRead,
     ContractVersionRead,
+    ContractStructureElementRead,
+    ContractVersionStructureRead,
     TagCreate,
     TagRead,
 )
@@ -556,6 +565,9 @@ def process_contract_version(
                 block_type=block.block_type,
                 page_number=block.page_number,
                 text=block.text,
+                paragraph_style=block.paragraph_style,
+                list_format=block.list_format,
+                list_level=block.list_level,
             )
             for block in blocks
         ]
@@ -619,6 +631,229 @@ def get_contract_version_extraction(
         error=extraction.error,
         blocks=extraction.blocks,
     )
+
+
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/structure",
+    response_model=ContractVersionStructureRead,
+)
+def recognize_contract_version_structure(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionStructureRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, lock_version=True
+    )
+    structure = session.scalar(
+        select(ContractVersionStructure)
+        .options(selectinload(ContractVersionStructure.elements))
+        .where(ContractVersionStructure.contract_version_id == version.id)
+        .with_for_update()
+    )
+    if structure is not None and structure.source_extraction_id != extraction.id:
+        raise HTTPException(
+            status_code=409,
+            detail="The structure result does not match the completed extraction.",
+        )
+    if structure is not None:
+        if structure.status is StructureRecognitionStatus.PROCESSING:
+            raise HTTPException(
+                status_code=409, detail="Structure recognition is in progress."
+            )
+        if (
+            structure.status is StructureRecognitionStatus.COMPLETED
+            and structure.elements
+        ):
+            return _structure_read(contract_id, version.id, structure)
+        structure.status = StructureRecognitionStatus.PROCESSING
+        structure.started_at = datetime.now(UTC)
+        structure.recognized_at = None
+        structure.error = None
+    else:
+        structure = ContractVersionStructure(
+            contract_version_id=version.id,
+            source_extraction_id=extraction.id,
+            status=StructureRecognitionStatus.PROCESSING,
+            started_at=datetime.now(UTC),
+        )
+        session.add(structure)
+
+    session.commit()
+
+    try:
+        recognized = recognize_document_structure(extraction.blocks)
+    except StructureRecognitionError as error:
+        return _record_structure_failure(
+            session, structure, str(error), status.HTTP_422_UNPROCESSABLE_CONTENT, error
+        )
+    if not recognized:
+        error = StructureRecognitionError(
+            "No usable document structure was recognized."
+        )
+        return _record_structure_failure(
+            session, structure, str(error), status.HTTP_422_UNPROCESSABLE_CONTENT, error
+        )
+
+    for existing_element in reversed(structure.elements):
+        session.delete(existing_element)
+    session.flush()
+
+    elements: list[ContractStructureElement] = []
+    for item in recognized:
+        parent = (
+            elements[item.parent_index]
+            if item.parent_index is not None
+            else None
+        )
+        element = ContractStructureElement(
+            structure_id=structure.id,
+            source_block_id=item.source_block_id,
+            block_order=item.block_order,
+            element_order=item.element_order,
+            element_type=item.element_type,
+            text=item.text,
+            section_number=item.section_number,
+            parent=parent,
+            hierarchy_level=item.hierarchy_level,
+            page_number=item.page_number,
+            confidence=item.confidence,
+            uncertain=item.uncertain,
+        )
+        elements.append(element)
+    session.add_all(elements)
+    structure.status = StructureRecognitionStatus.COMPLETED
+    structure.recognized_at = datetime.now(UTC)
+    structure.error = None
+    session.commit()
+    structure = session.scalar(
+        select(ContractVersionStructure)
+        .options(selectinload(ContractVersionStructure.elements))
+        .execution_options(populate_existing=True)
+        .where(ContractVersionStructure.id == structure.id)
+    )
+    if structure is None:
+        raise HTTPException(
+            status_code=500, detail="The completed structure result is unavailable."
+        )
+    return _structure_read(contract_id, version.id, structure)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/structure",
+    response_model=ContractVersionStructureRead,
+)
+def get_contract_version_structure(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionStructureRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id
+    )
+    structure = session.scalar(
+        select(ContractVersionStructure)
+        .options(selectinload(ContractVersionStructure.elements))
+        .where(ContractVersionStructure.contract_version_id == version.id)
+    )
+    if structure is None:
+        return ContractVersionStructureRead(
+            contract_id=contract_id,
+            version_id=version.id,
+            source_extraction_id=extraction.id,
+            status=StructureRecognitionStatus.PENDING,
+            error=None,
+            started_at=None,
+            recognized_at=None,
+            elements=[],
+        )
+    if structure.status is StructureRecognitionStatus.PROCESSING:
+        raise HTTPException(
+            status_code=409, detail="Structure recognition is in progress."
+        )
+    if structure.status is StructureRecognitionStatus.FAILED:
+        raise HTTPException(
+            status_code=422,
+            detail=structure.error or "Document structure recognition failed.",
+        )
+    if not structure.elements:
+        raise HTTPException(
+            status_code=409, detail="The completed structure result is unavailable."
+        )
+    return _structure_read(contract_id, version.id, structure)
+
+
+def _completed_version_extraction(
+    session: Session,
+    contract_id: int,
+    version_id: int,
+    *,
+    lock_version: bool = False,
+) -> tuple[ContractVersion, ContractVersionExtraction]:
+    if session.get(Contract, contract_id) is None:
+        raise HTTPException(status_code=404, detail="Contract not found.")
+    version_query = select(ContractVersion).where(
+        ContractVersion.id == version_id,
+        ContractVersion.contract_id == contract_id,
+    )
+    if lock_version:
+        version_query = version_query.with_for_update()
+    version = session.scalar(version_query)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Contract version not found.")
+    if version.processing_status is DocumentProcessingStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Document extraction has not started.")
+    if version.processing_status is DocumentProcessingStatus.PROCESSING:
+        raise HTTPException(status_code=409, detail="Document extraction is in progress.")
+    if version.processing_status is DocumentProcessingStatus.FAILED:
+        raise HTTPException(
+            status_code=422,
+            detail=version.processing_error or "Document extraction failed.",
+        )
+    extraction = session.scalar(
+        select(ContractVersionExtraction)
+        .options(selectinload(ContractVersionExtraction.blocks))
+        .where(ContractVersionExtraction.contract_version_id == version.id)
+    )
+    if (
+        extraction is None
+        or extraction.extracted_at is None
+        or not extraction.blocks
+    ):
+        raise HTTPException(
+            status_code=409, detail="The completed extraction result is unavailable."
+        )
+    return version, extraction
+
+
+def _structure_read(
+    contract_id: int,
+    version_id: int,
+    structure: ContractVersionStructure,
+) -> ContractVersionStructureRead:
+    return ContractVersionStructureRead(
+        contract_id=contract_id,
+        version_id=version_id,
+        source_extraction_id=structure.source_extraction_id,
+        status=structure.status,
+        error=structure.error,
+        started_at=structure.started_at,
+        recognized_at=structure.recognized_at,
+        elements=[
+            ContractStructureElementRead.model_validate(element)
+            for element in structure.elements
+        ],
+    )
+
+
+def _record_structure_failure(
+    session: Session,
+    structure: ContractVersionStructure,
+    reason: str,
+    response_status: int,
+    error: Exception,
+) -> NoReturn:
+    structure.status = StructureRecognitionStatus.FAILED
+    structure.recognized_at = datetime.now(UTC)
+    structure.error = reason
+    session.commit()
+    raise HTTPException(status_code=response_status, detail=reason) from error
 
 
 def _record_processing_failure(

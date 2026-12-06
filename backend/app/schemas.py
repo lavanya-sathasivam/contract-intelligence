@@ -8,6 +8,8 @@ from app.models.contract import (
     ContractStatus,
     DocumentProcessingStatus,
     ExtractionBlockType,
+    StructureElementType,
+    StructureRecognitionStatus,
 )
 
 
@@ -113,6 +115,9 @@ class ExtractedTextBlockRead(BaseModel):
     block_type: ExtractionBlockType
     page_number: int | None
     text: str
+    paragraph_style: str | None
+    list_format: str | None
+    list_level: int | None
 
 
 class ContractVersionExtractionRead(BaseModel):
@@ -122,6 +127,34 @@ class ContractVersionExtractionRead(BaseModel):
     extracted_at: datetime
     error: str | None
     blocks: list[ExtractedTextBlockRead]
+
+
+class ContractStructureElementRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_block_id: int
+    block_order: int
+    element_order: int
+    element_type: StructureElementType
+    text: str
+    section_number: str | None
+    parent_id: int | None
+    hierarchy_level: int
+    page_number: int | None
+    confidence: float
+    uncertain: bool
+
+
+class ContractVersionStructureRead(BaseModel):
+    contract_id: int
+    version_id: int
+    source_extraction_id: int
+    status: StructureRecognitionStatus
+    error: str | None
+    started_at: datetime | None
+    recognized_at: datetime | None
+    elements: list[ContractStructureElementRead]
 
 
 class ContractRead(BaseModel):

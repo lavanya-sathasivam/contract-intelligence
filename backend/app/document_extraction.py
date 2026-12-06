@@ -28,6 +28,9 @@ class ExtractedTextBlock:
     block_type: ExtractionBlockType
     page_number: int | None
     text: str
+    paragraph_style: str | None = None
+    list_format: str | None = None
+    list_level: int | None = None
 
 
 def extract_document(path: Path, content_type: str) -> list[ExtractedTextBlock]:
@@ -70,6 +73,7 @@ def _extract_docx(path: Path) -> list[ExtractedTextBlock]:
     try:
         with zipfile.ZipFile(path) as archive:
             document = ElementTree.fromstring(archive.read("word/document.xml"))
+            numbering_formats = _numbering_formats(archive)
         body = next(
             (child for child in document if child.tag == f"{WORDPROCESSING}body"),
             None,
@@ -82,12 +86,18 @@ def _extract_docx(path: Path) -> list[ExtractedTextBlock]:
             if element.tag == f"{WORDPROCESSING}p":
                 text = _paragraph_text(element)
                 if text.strip():
+                    style, list_format, list_level = _paragraph_metadata(
+                        element, numbering_formats
+                    )
                     blocks.append(
                         ExtractedTextBlock(
                             block_index=len(blocks),
                             block_type=ExtractionBlockType.PARAGRAPH,
                             page_number=None,
                             text=text,
+                            paragraph_style=style,
+                            list_format=list_format,
+                            list_level=list_level,
                         )
                     )
             elif element.tag == f"{WORDPROCESSING}tbl":
@@ -116,6 +126,111 @@ def _extract_docx(path: Path) -> list[ExtractedTextBlock]:
     if not blocks:
         raise DocumentExtractionError("No readable text was found in the DOCX document.")
     return blocks
+
+
+def _numbering_formats(archive: zipfile.ZipFile) -> dict[tuple[int, int], str]:
+    try:
+        numbering = ElementTree.fromstring(archive.read("word/numbering.xml"))
+    except KeyError:
+        return {}
+    except ElementTree.ParseError:
+        return {}
+
+    abstract_formats: dict[tuple[int, int], str] = {}
+    for abstract in numbering.findall(f"{WORDPROCESSING}abstractNum"):
+        abstract_id = abstract.get(f"{WORDPROCESSING}abstractNumId")
+        if abstract_id is None:
+            continue
+        for level in abstract.findall(f"{WORDPROCESSING}lvl"):
+            level_id = level.get(f"{WORDPROCESSING}ilvl")
+            number_format = level.find(f"{WORDPROCESSING}numFmt")
+            if level_id is not None and number_format is not None:
+                try:
+                    abstract_formats[(int(abstract_id), int(level_id))] = (
+                        number_format.get(f"{WORDPROCESSING}val", "unknown")
+                    )
+                except ValueError:
+                    continue
+
+    formats: dict[tuple[int, int], str] = {}
+    for numbering_instance in numbering.findall(f"{WORDPROCESSING}num"):
+        number_id = numbering_instance.get(f"{WORDPROCESSING}numId")
+        abstract_reference = numbering_instance.find(
+            f"{WORDPROCESSING}abstractNumId"
+        )
+        if number_id is None or abstract_reference is None:
+            continue
+        try:
+            parsed_number_id = int(number_id)
+            abstract_id = int(
+                abstract_reference.get(f"{WORDPROCESSING}val", "")
+            )
+        except ValueError:
+            continue
+        formats.update(
+            {
+                (parsed_number_id, level_id): number_format
+                for (mapped_abstract_id, level_id), number_format in abstract_formats.items()
+                if mapped_abstract_id == abstract_id
+            }
+        )
+        for override in numbering_instance.findall(f"{WORDPROCESSING}lvlOverride"):
+            level_id = override.get(f"{WORDPROCESSING}ilvl")
+            level = override.find(f"{WORDPROCESSING}lvl")
+            number_format = (
+                level.find(f"{WORDPROCESSING}numFmt")
+                if level is not None
+                else None
+            )
+            if level_id is not None and number_format is not None:
+                try:
+                    formats[(parsed_number_id, int(level_id))] = number_format.get(
+                        f"{WORDPROCESSING}val", "unknown"
+                    )
+                except ValueError:
+                    continue
+    return formats
+
+
+def _paragraph_metadata(
+    paragraph: ElementTree.Element,
+    numbering_formats: dict[tuple[int, int], str],
+) -> tuple[str | None, str | None, int | None]:
+    properties = paragraph.find(f"{WORDPROCESSING}pPr")
+    if properties is None:
+        return None, None, None
+
+    style_element = properties.find(f"{WORDPROCESSING}pStyle")
+    style = (
+        style_element.get(f"{WORDPROCESSING}val")
+        if style_element is not None
+        else None
+    )
+    numbering = properties.find(f"{WORDPROCESSING}numPr")
+    if numbering is None:
+        return style, None, None
+
+    level_element = numbering.find(f"{WORDPROCESSING}ilvl")
+    number_element = numbering.find(f"{WORDPROCESSING}numId")
+    try:
+        level = (
+            int(level_element.get(f"{WORDPROCESSING}val", "0"))
+            if level_element is not None
+            else 0
+        )
+        number_id = (
+            int(number_element.get(f"{WORDPROCESSING}val", ""))
+            if number_element is not None
+            else None
+        )
+    except ValueError:
+        return style, "unknown", 0
+    list_format = (
+        numbering_formats.get((number_id, level), "unknown")
+        if number_id is not None
+        else "unknown"
+    )
+    return style, list_format, level
 
 
 def _paragraph_text(paragraph: ElementTree.Element) -> str:

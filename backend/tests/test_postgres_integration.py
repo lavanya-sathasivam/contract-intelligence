@@ -169,6 +169,20 @@ def test_postgres_client_contract_version_and_download_workflow(postgres_api):
     assert extracted.json()["blocks"][0]["text"].strip() == (
         "Postgres integration text"
     )
+    structure = client.post(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/structure"
+    )
+    assert structure.status_code == 200
+    assert structure.json()["status"] == "completed"
+    assert structure.json()["source_extraction_id"] > 0
+    assert structure.json()["elements"][0]["text"].strip() == (
+        "Postgres integration text"
+    )
+    retrieved_structure = client.get(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/structure"
+    )
+    assert retrieved_structure.status_code == 200
+    assert retrieved_structure.json() == structure.json()
     versions = client.get(f"/api/contracts/{contract_id}/versions").json()
     assert [version["processing_status"] for version in versions] == [
         "completed",

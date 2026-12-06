@@ -69,6 +69,9 @@ export interface ExtractedTextBlockRead {
   block_type: "page" | "paragraph" | "table";
   page_number: number | null;
   text: string;
+  paragraph_style: string | null;
+  list_format: string | null;
+  list_level: number | null;
 }
 
 export interface ContractVersionExtractionRead {
