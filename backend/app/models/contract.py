@@ -78,6 +78,7 @@ class ClauseAnalysisStatus(str, enum.Enum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+    SUPERSEDED = "superseded"
 
 
 class ClauseClassificationStatus(str, enum.Enum):
@@ -88,6 +89,29 @@ class ClauseClassificationStatus(str, enum.Enum):
 class ClauseSegmentType(str, enum.Enum):
     CLAUSE = "clause"
     UNASSIGNED = "unassigned"
+
+
+class ClauseCategory(str, enum.Enum):
+    DEFINITIONS = "Definitions"
+    PARTIES = "Parties"
+    SCOPE_OF_SERVICES = "Scope of Services"
+    PAYMENT = "Payment"
+    TERM_AND_RENEWAL = "Term and Renewal"
+    TERMINATION = "Termination"
+    CONFIDENTIALITY = "Confidentiality"
+    INTELLECTUAL_PROPERTY = "Intellectual Property"
+    INDEMNIFICATION = "Indemnification"
+    LIMITATION_OF_LIABILITY = "Limitation of Liability"
+    WARRANTIES = "Warranties"
+    REPRESENTATIONS = "Representations"
+    GOVERNING_LAW = "Governing Law"
+    DISPUTE_RESOLUTION = "Dispute Resolution"
+    FORCE_MAJEURE = "Force Majeure"
+    ASSIGNMENT = "Assignment"
+    DATA_PROTECTION = "Data Protection"
+    NOTICES = "Notices"
+    MISCELLANEOUS = "Miscellaneous"
+    UNCLASSIFIED = "Unclassified"
 
 
 class Contract(Base):
@@ -134,6 +158,7 @@ class ContractVersion(Base):
     __tablename__ = "contract_versions"
     __table_args__ = (
         UniqueConstraint("contract_id", "version_number", name="uq_contract_version_number"),
+        Index("ix_contract_version_current_extraction", "current_extraction_id"),
         CheckConstraint("version_number > 0", name="ck_contract_version_positive"),
         CheckConstraint("file_size > 0", name="ck_contract_version_file_size_positive"),
         CheckConstraint(
@@ -172,20 +197,36 @@ class ContractVersion(Base):
         DateTime(timezone=True), nullable=True
     )
     processing_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    current_extraction_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "contract_version_extractions.id",
+            ondelete="SET NULL",
+            name="fk_contract_version_current_extraction",
+            use_alter=True,
+        ),
+        nullable=True,
+    )
     uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
     contract: Mapped["Contract"] = relationship(back_populates="versions")
-    extraction: Mapped["ContractVersionExtraction | None"] = relationship(
+    extractions: Mapped[list["ContractVersionExtraction"]] = relationship(
         back_populates="version",
         cascade="all, delete-orphan",
-        uselist=False,
+        foreign_keys="ContractVersionExtraction.contract_version_id",
+        order_by="ContractVersionExtraction.id",
     )
-    structure: Mapped["ContractVersionStructure | None"] = relationship(
+    current_extraction: Mapped["ContractVersionExtraction | None"] = relationship(
+        foreign_keys=[current_extraction_id],
+        post_update=True,
+        uselist=False,
+        overlaps="extractions,version",
+    )
+    structures: Mapped[list["ContractVersionStructure"]] = relationship(
         back_populates="version",
         cascade="all, delete-orphan",
-        uselist=False,
+        order_by="ContractVersionStructure.id",
     )
     normalization: Mapped["ContractVersionNormalization | None"] = relationship(
         back_populates="version",
@@ -214,7 +255,6 @@ class ContractVersionExtraction(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     contract_version_id: Mapped[int] = mapped_column(
         ForeignKey("contract_versions.id", ondelete="CASCADE"),
-        unique=True,
         nullable=False,
     )
     extracted_at: Mapped[datetime | None] = mapped_column(
@@ -222,7 +262,11 @@ class ContractVersionExtraction(Base):
     )
     error: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
-    version: Mapped[ContractVersion] = relationship(back_populates="extraction")
+    version: Mapped[ContractVersion] = relationship(
+        back_populates="extractions",
+        foreign_keys=[contract_version_id],
+        overlaps="current_extraction",
+    )
     blocks: Mapped[list["ContractExtractionBlock"]] = relationship(
         back_populates="extraction",
         cascade="all, delete-orphan",
@@ -326,7 +370,7 @@ class ContractVersionClauseAnalysis(Base):
         ),
         Index("ix_clause_analysis_version", "contract_version_id"),
         Index("ix_clause_analysis_source_extraction", "source_extraction_id"),
-        CheckConstraint("status IN ('pending', 'processing', 'completed', 'failed')", name="ck_clause_analysis_status"),
+        CheckConstraint("status IN ('pending', 'processing', 'completed', 'failed', 'superseded')", name="ck_clause_analysis_status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -343,6 +387,8 @@ class ContractVersionClauseAnalysis(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    classification_ruleset_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    classified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     version: Mapped[ContractVersion] = relationship(
         back_populates="clause_analyses", foreign_keys=[contract_version_id], overlaps="clause_analyses"
@@ -362,6 +408,7 @@ class ContractClause(Base):
         UniqueConstraint("id", "analysis_id", name="uq_clause_id_analysis"),
         Index("ix_clause_analysis_order", "analysis_id", "source_order"),
         Index("ix_clause_parent", "parent_clause_id"),
+        Index("ix_contract_clauses_category", "category"),
         ForeignKeyConstraint(["parent_clause_id", "analysis_id"], ["contract_clauses.id", "contract_clauses.analysis_id"], name="fk_clause_parent_same_analysis", ondelete="CASCADE"),
         CheckConstraint("source_order >= 0", name="ck_clause_source_order_nonnegative"),
         CheckConstraint("hierarchy_level >= 0", name="ck_clause_hierarchy_level_nonnegative"),
@@ -380,6 +427,11 @@ class ContractClause(Base):
     heading: Mapped[str | None] = mapped_column(String(500), nullable=True)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     category: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    classification_rule: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    classification_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    boundary_rule: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    boundary_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    boundary_uncertainty_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     boundary_confidence: Mapped[float] = mapped_column(Float, nullable=False)
     classification_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     uncertain: Mapped[bool] = mapped_column(nullable=False, default=False)
@@ -439,9 +491,6 @@ class ContractVersionStructure(Base):
     __tablename__ = "contract_version_structures"
     __table_args__ = (
         UniqueConstraint(
-            "contract_version_id", name="uq_contract_version_structure_version"
-        ),
-        UniqueConstraint(
             "source_extraction_id", name="uq_contract_version_structure_extraction"
         ),
         Index("uq_structure_id_version", "id", "contract_version_id", unique=True),
@@ -478,7 +527,7 @@ class ContractVersionStructure(Base):
         DateTime(timezone=True), nullable=True
     )
 
-    version: Mapped[ContractVersion] = relationship(back_populates="structure")
+    version: Mapped[ContractVersion] = relationship(back_populates="structures")
     source_extraction: Mapped[ContractVersionExtraction] = relationship(
         back_populates="structure"
     )

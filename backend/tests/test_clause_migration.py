@@ -18,6 +18,8 @@ def test_clause_segmentation_migration_up_and_down(tmp_path, monkeypatch):
 
     command.upgrade(config, "head")
     command.check(config)
+    command.downgrade(config, "0007_clause_segmentation")
+    command.upgrade(config, "head")
     command.downgrade(config, "0006_clause_knowledge_foundation")
     command.upgrade(config, "head")
 

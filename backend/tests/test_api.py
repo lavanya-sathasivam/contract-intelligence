@@ -28,6 +28,7 @@ from app.models import (
     ContractStructureElement,
     ContractVersion,
     ContractVersionClauseAnalysis,
+    ClauseAnalysisStatus,
     ContractVersionExtraction,
     ContractVersionNormalization,
     ContractVersionQualityAssessment,
@@ -932,6 +933,10 @@ def test_failed_retry_keeps_old_blocks_and_replaces_them_only_on_success(api):
     version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
     endpoint = f"/api/contracts/{created['id']}/versions/{version['id']}/process"
     assert client.post(endpoint).status_code == 200
+    original_clause_state = client.post(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/clauses"
+    ).json()
+    original_analysis_id = original_clause_state["current_analysis"]["id"]
     stored_path = stored_path_for(factory, storage_root, version["id"])
 
     with factory() as session:
@@ -951,10 +956,20 @@ def test_failed_retry_keeps_old_blocks_and_replaces_them_only_on_success(api):
     stored_path.write_bytes(b"corrupt")
     failed_retry = client.post(endpoint)
     assert failed_retry.status_code == 422
+    preserved_clause_state = client.get(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/clauses"
+    )
+    assert preserved_clause_state.status_code == 200
+    assert preserved_clause_state.json()["current_analysis"]["id"] == original_analysis_id
     with factory() as session:
         existing_text = session.scalar(
-            select(ContractExtractionBlock.text).join(ContractVersionExtraction).where(
-                ContractVersionExtraction.contract_version_id == version["id"]
+            select(ContractExtractionBlock.text)
+            .join(ContractVersionExtraction)
+            .where(
+                ContractVersionExtraction.contract_version_id == version["id"],
+                ContractVersionExtraction.id == session.get(
+                    ContractVersion, version["id"]
+                ).current_extraction_id,
             )
         )
         assert existing_text == "Previously extracted text"
@@ -974,12 +989,12 @@ def test_failed_retry_keeps_old_blocks_and_replaces_them_only_on_success(api):
             select(func.count()).select_from(ContractVersionExtraction).where(
                 ContractVersionExtraction.contract_version_id == version["id"]
             )
-        ) == 1
+        ) == 3
         assert session.scalar(
             select(func.count()).select_from(ContractExtractionBlock).join(
                 ContractVersionExtraction
             ).where(ContractVersionExtraction.contract_version_id == version["id"])
-        ) == 1
+        ) == 2
 
 
 @pytest.mark.parametrize(
@@ -1929,6 +1944,14 @@ def test_clause_api_segments_realistic_pdf_with_unassigned_intro_and_traceable_s
     analysis = result["current_analysis"]
     assert analysis["source_extraction_id"] > 0
     assert analysis["source_structure_id"] is None
+    assert analysis["source_coverage_status"] == "has_unassigned"
+    assert analysis["source_coverage_errors"] == []
+    assert len(analysis["source_coverage"]) == 2
+    assert analysis["source_coverage"][0]["unassigned_ranges"]
+    assert all(
+        item["uncovered_non_whitespace_char_count"] == 0
+        for item in analysis["source_coverage"]
+    )
     segments = analysis["clauses"]
     assert [item["segment_type"] for item in segments] == [
         "unassigned", "clause", "clause", "clause"
@@ -1940,6 +1963,12 @@ def test_clause_api_segments_realistic_pdf_with_unassigned_intro_and_traceable_s
     assert [span["page_number"] for span in segments[2]["source_spans"]] == [2]
     assert segments[0]["classification_status"] == "unclassified"
     assert segments[0]["uncertain"] is True
+    assert segments[0]["boundary_rule"] == "unassigned_without_boundary"
+    assert segments[0]["boundary_evidence"] == segments[0]["text"]
+    assert segments[1]["boundary_rule"] == "plausible_numbered_heading_without_structure"
+    assert segments[1]["boundary_evidence"] == "1. PAYMENT TERMS"
+    assert segments[1]["boundary_uncertainty_reason"] == "numbered_heading_is_not_conclusive_clause_evidence"
+    assert segments[1]["boundary_confidence"] != segments[1]["classification_confidence"]
 
     with factory() as session:
         extraction = session.scalar(
@@ -1949,11 +1978,16 @@ def test_clause_api_segments_realistic_pdf_with_unassigned_intro_and_traceable_s
         )
         assert extraction is not None
         for segment in segments:
+            original_slices = []
             for span in segment["source_spans"]:
                 source = session.get(ContractExtractionBlock, span["source_block_id"])
                 assert source is not None and source.extraction_id == extraction.id
                 assert 0 <= span["start_char"] < span["end_char"] <= len(source.text)
                 assert source.text[span["start_char"]:span["end_char"]]
+                original_slices.append(
+                    source.text[span["start_char"]:span["end_char"]]
+                )
+            assert "\n".join(original_slices) == segment["text"]
 
     repeated = client.post(f"{endpoint}/clauses").json()
     assert repeated["current_analysis"]["id"] == analysis["id"]
@@ -1976,6 +2010,7 @@ def test_clause_api_uses_docx_heading_style_and_null_pages(api):
     assert payment["heading"] == "Payment Terms"
     assert payment["source_spans"]
     assert all(span["page_number"] is None for clause in analysis["clauses"] for span in clause["source_spans"])
+    assert all(item["page_number"] is None for item in analysis["source_coverage"])
 
 
 def test_clause_failed_retry_keeps_previous_success_and_get_reports_both(api, monkeypatch):
@@ -2072,7 +2107,7 @@ def test_clause_analysis_is_isolated_between_versions_of_one_contract(api):
         assert {analysis.contract_version_id for analysis in analyses} == {first["id"], second["id"]}
 
 
-def test_successful_reextraction_removes_stale_clause_results_atomically(api):
+def test_successful_reextraction_supersedes_clause_results_and_preserves_history(api):
     client, factory, storage_root = api
     original = pdf_bytes_with_text(["1. PAYMENT", "Payment is due within thirty days."])
     contract = upload_contract(client, contents=original).json()
@@ -2080,6 +2115,7 @@ def test_successful_reextraction_removes_stale_clause_results_atomically(api):
     endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
     assert client.post(f"{endpoint}/process").status_code == 200
     first = client.post(f"{endpoint}/clauses").json()["current_analysis"]
+    assert client.post(f"{endpoint}/clauses/classify").status_code == 200
     path = stored_path_for(factory, storage_root, version["id"])
     with factory() as session:
         row = session.get(ContractVersion, version["id"])
@@ -2094,4 +2130,91 @@ def test_successful_reextraction_removes_stale_clause_results_atomically(api):
     assert state["status"] == "pending"
     assert state["current_analysis"] is None
     with factory() as session:
-        assert session.get(ContractVersionClauseAnalysis, first["id"]) is None
+        historical = session.get(ContractVersionClauseAnalysis, first["id"])
+        assert historical is not None
+        assert historical.status is ClauseAnalysisStatus.SUPERSEDED
+        assert historical.clauses
+        assert historical.clauses[0].source_spans
+        assert historical.ruleset_version == "1.1"
+        assert historical.clauses[0].boundary_rule is not None
+        assert historical.clauses[0].boundary_evidence is not None
+
+
+def test_clause_classification_requires_segmentation_and_retries_deterministically(api):
+    client, factory, _ = api
+    contents = pdf_bytes_with_text(
+        [
+            "1. PAYMENT",
+            "Customer shall pay each invoice within thirty days after receipt.",
+            "2. REPRESENTATIONS",
+            "Each party represents that its statements are true and correct.",
+            "General introductory language retained for context.",
+        ]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    blocked = client.post(f"{endpoint}/clauses/classify")
+    assert blocked.status_code == 409
+
+    segmented = client.post(f"{endpoint}/clauses")
+    assert segmented.status_code == 200
+    first = client.post(f"{endpoint}/clauses/classify")
+    assert first.status_code == 200, first.text
+    analysis = first.json()["current_analysis"]
+    assert analysis["classification_ruleset_version"]
+    assert analysis["classified_at"] is not None
+    first_values = [
+        (
+            clause["category"],
+            clause["classification_confidence"],
+            clause["classification_rule"],
+            clause["classification_evidence"],
+        )
+        for clause in analysis["clauses"]
+    ]
+    second = client.post(f"{endpoint}/clauses/classify")
+    assert second.status_code == 200
+    second_values = [
+        (
+            clause["category"],
+            clause["classification_confidence"],
+            clause["classification_rule"],
+            clause["classification_evidence"],
+        )
+        for clause in second.json()["current_analysis"]["clauses"]
+    ]
+    assert first_values == second_values
+    assert any(item[0] == "Payment" for item in first_values)
+    assert any(item[0] == "Representations" for item in first_values)
+
+    import app.routes as routes
+
+    original = routes.enrich_clauses
+
+    def fail(*_args, **_kwargs):
+        raise ValueError("injected safe failure")
+
+    routes.enrich_clauses = fail
+    try:
+        failed = client.post(f"{endpoint}/clauses/classify")
+    finally:
+        routes.enrich_clauses = original
+    assert failed.status_code == 422
+    after_failure = client.get(f"{endpoint}/clauses").json()["current_analysis"]
+    after_values = [
+        (
+            clause["category"],
+            clause["classification_confidence"],
+            clause["classification_rule"],
+            clause["classification_evidence"],
+        )
+        for clause in after_failure["clauses"]
+    ]
+    assert after_values == first_values
+    with factory() as session:
+        analysis = session.get(ContractVersionClauseAnalysis, after_failure["id"])
+        assert analysis is not None
+        assert analysis.classification_ruleset_version is not None
+        assert all(clause.source_spans for clause in analysis.clauses)

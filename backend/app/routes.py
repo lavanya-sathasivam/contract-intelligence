@@ -5,7 +5,7 @@ from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -15,7 +15,12 @@ from app.document_extraction import DocumentExtractionError, extract_document
 from app.clause_segmentation import (
     CLAUSE_SEGMENTATION_RULESET_VERSION,
     ClauseSegmentationError,
+    assess_source_coverage,
     identify_clause_segments,
+)
+from app.clause_intelligence import (
+    CLAUSE_INTELLIGENCE_RULESET_VERSION,
+    enrich_clauses,
 )
 from app.document_structure import (
     StructureRecognitionError,
@@ -73,6 +78,8 @@ from app.schemas import (
     ContractVersionNormalizationRead,
     ContractQualityWarningRead,
     ContractVersionQualityAssessmentRead,
+    ContractSourceBlockCoverageRead,
+    ContractSourceCoverageRangeRead,
     ContractVersionClauseAnalysisRead,
     ContractVersionClauseStatusRead,
     TagCreate,
@@ -510,10 +517,10 @@ def process_contract_version(
     )
     if version is None:
         raise HTTPException(status_code=404, detail="Contract version not found.")
-    extraction = session.scalar(
-        select(ContractVersionExtraction).where(
-            ContractVersionExtraction.contract_version_id == version.id
-        )
+    extraction = (
+        session.get(ContractVersionExtraction, version.current_extraction_id)
+        if version.current_extraction_id is not None
+        else None
     )
     if version.processing_status is DocumentProcessingStatus.COMPLETED:
         if extraction is None or extraction.extracted_at is None:
@@ -540,10 +547,11 @@ def process_contract_version(
             status_code=409,
             detail=f"Processing cannot start from '{version.processing_status}' status.",
         )
-    if extraction is None:
-        extraction = ContractVersionExtraction(contract_version_id=version.id)
-        session.add(extraction)
-        session.flush()
+    # Each extraction attempt has its own immutable output row. The current pointer
+    # advances only after extraction and block persistence succeed.
+    extraction = ContractVersionExtraction(contract_version_id=version.id)
+    session.add(extraction)
+    session.flush()
 
     version.processing_status = DocumentProcessingStatus.PROCESSING
     version.processing_started_at = datetime.now(UTC)
@@ -582,18 +590,6 @@ def process_contract_version(
         )
 
     _invalidate_version_quality_results(session, version.id)
-    # Old clause spans point to the extraction blocks being replaced below.
-    # Delete those analyses atomically with successful extraction replacement.
-    session.execute(
-        delete(ContractVersionClauseAnalysis).where(
-            ContractVersionClauseAnalysis.contract_version_id == version.id
-        )
-    )
-    session.execute(
-        delete(ContractExtractionBlock).where(
-            ContractExtractionBlock.extraction_id == extraction.id
-        )
-    )
     session.add_all(
         [
             ContractExtractionBlock(
@@ -612,9 +608,19 @@ def process_contract_version(
     extracted_at = datetime.now(UTC)
     extraction.extracted_at = extracted_at
     extraction.error = None
+    version.current_extraction_id = extraction.id
     version.processing_status = DocumentProcessingStatus.COMPLETED
     version.processing_completed_at = extracted_at
     version.processing_error = None
+    session.execute(
+        update(ContractVersionClauseAnalysis)
+        .where(
+            ContractVersionClauseAnalysis.contract_version_id == version.id,
+            ContractVersionClauseAnalysis.source_extraction_id != extraction.id,
+            ContractVersionClauseAnalysis.status != ClauseAnalysisStatus.SUPERSEDED,
+        )
+        .values(status=ClauseAnalysisStatus.SUPERSEDED)
+    )
     session.commit()
     session.refresh(version)
     return ContractVersionRead.model_validate(version)
@@ -641,7 +647,10 @@ def get_contract_version_extraction(
         raise HTTPException(status_code=409, detail="Document extraction has not started.")
     if version.processing_status is DocumentProcessingStatus.PROCESSING:
         raise HTTPException(status_code=409, detail="Document extraction is in progress.")
-    if version.processing_status is DocumentProcessingStatus.FAILED:
+    if (
+        version.processing_status is DocumentProcessingStatus.FAILED
+        and version.current_extraction_id is None
+    ):
         raise HTTPException(
             status_code=422,
             detail=version.processing_error or "Document extraction failed.",
@@ -650,7 +659,7 @@ def get_contract_version_extraction(
     extraction = session.scalar(
         select(ContractVersionExtraction)
         .options(selectinload(ContractVersionExtraction.blocks))
-        .where(ContractVersionExtraction.contract_version_id == version.id)
+        .where(ContractVersionExtraction.id == version.current_extraction_id)
     )
     if (
         extraction is None
@@ -665,7 +674,11 @@ def get_contract_version_extraction(
         version_id=version.id,
         status=version.processing_status,
         extracted_at=extraction.extracted_at,
-        error=extraction.error,
+        error=(
+            version.processing_error
+            if version.processing_status is DocumentProcessingStatus.FAILED
+            else extraction.error
+        ),
         blocks=extraction.blocks,
     )
 
@@ -683,7 +696,10 @@ def recognize_contract_version_structure(
     structure = session.scalar(
         select(ContractVersionStructure)
         .options(selectinload(ContractVersionStructure.elements))
-        .where(ContractVersionStructure.contract_version_id == version.id)
+        .where(
+            ContractVersionStructure.contract_version_id == version.id,
+            ContractVersionStructure.source_extraction_id == extraction.id,
+        )
         .with_for_update()
     )
     if structure is not None and structure.source_extraction_id != extraction.id:
@@ -787,7 +803,10 @@ def get_contract_version_structure(
     structure = session.scalar(
         select(ContractVersionStructure)
         .options(selectinload(ContractVersionStructure.elements))
-        .where(ContractVersionStructure.contract_version_id == version.id)
+        .where(
+            ContractVersionStructure.contract_version_id == version.id,
+            ContractVersionStructure.source_extraction_id == extraction.id,
+        )
     )
     if structure is None:
         return ContractVersionStructureRead(
@@ -1168,6 +1187,9 @@ def identify_contract_version_clauses(
                 boundary_confidence=segment.boundary_confidence,
                 classification_confidence=None,
                 uncertain=segment.uncertain,
+                boundary_rule=segment.boundary_rule,
+                boundary_evidence=segment.boundary_evidence,
+                boundary_uncertainty_reason=segment.boundary_uncertainty_reason,
                 classification_status=ClauseClassificationStatus.UNCLASSIFIED,
                 segment_type=ClauseSegmentType(segment.segment_type),
             )
@@ -1193,6 +1215,12 @@ def identify_contract_version_clauses(
                     )
                 )
             clauses.append(clause)
+        coverage = assess_source_coverage(extraction.blocks, clauses)
+        if coverage.status == "invalid":
+            raise ClauseSegmentationError(
+                "Generated clause source references failed validation: "
+                + ", ".join(coverage.errors)
+            )
         session.add_all(clauses)
         analysis.status = ClauseAnalysisStatus.COMPLETED
         analysis.completed_at = datetime.now(UTC)
@@ -1234,6 +1262,89 @@ def get_contract_version_clauses(
     return _clause_status_read(session, contract_id, version, extraction)
 
 
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/clauses/classify",
+    response_model=ContractVersionClauseStatusRead,
+)
+def classify_contract_version_clauses(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionClauseStatusRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, lock_version=True
+    )
+    analysis = session.scalar(
+        select(ContractVersionClauseAnalysis)
+        .options(
+            selectinload(ContractVersionClauseAnalysis.clauses)
+            .selectinload(ContractClause.source_spans)
+            .selectinload(ContractClauseSourceSpan.source_block)
+        )
+        .where(
+            ContractVersionClauseAnalysis.contract_version_id == version.id,
+            ContractVersionClauseAnalysis.source_extraction_id == extraction.id,
+            ContractVersionClauseAnalysis.ruleset_version == CLAUSE_SEGMENTATION_RULESET_VERSION,
+            ContractVersionClauseAnalysis.status == ClauseAnalysisStatus.COMPLETED,
+        )
+        .order_by(ContractVersionClauseAnalysis.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if analysis is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Successful clause segmentation for the current extraction is required.",
+        )
+
+    elements: list[ContractStructureElement] = []
+    if analysis.source_structure_id is not None:
+        structure = session.get(ContractVersionStructure, analysis.source_structure_id)
+        if (
+            structure is None
+            or structure.contract_version_id != version.id
+            or structure.source_extraction_id != extraction.id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Clause segmentation structure provenance is unavailable.",
+            )
+        elements = list(
+            session.scalars(
+                select(ContractStructureElement).where(
+                    ContractStructureElement.structure_id == structure.id
+                )
+            ).all()
+        )
+
+    try:
+        enrichment = enrich_clauses(analysis.clauses, elements)
+        by_id = {clause.id: clause for clause in analysis.clauses}
+        if len(enrichment) != len(by_id) or any(item.clause_id not in by_id for item in enrichment):
+            raise ValueError("Clause enrichment returned incomplete clause references.")
+        for item in enrichment:
+            clause = by_id[item.clause_id]
+            clause.parent_clause_id = item.parent_clause_id
+            clause.hierarchy_level = item.hierarchy_level
+            clause.category = item.category.value
+            clause.classification_status = item.classification_status
+            clause.classification_confidence = item.classification_confidence
+            clause.classification_rule = item.classification_rule
+            clause.classification_evidence = item.classification_evidence
+        analysis.classification_ruleset_version = CLAUSE_INTELLIGENCE_RULESET_VERSION
+        analysis.classified_at = datetime.now(UTC)
+        session.commit()
+    except Exception as error:
+        logger.exception(
+            "Clause classification failed for contract version %s.", version.id
+        )
+        session.rollback()
+        raise HTTPException(
+            status_code=422,
+            detail="Clause hierarchy and classification could not be completed safely.",
+        ) from error
+
+    return _clause_status_read(session, contract_id, version, extraction)
+
+
 def _clause_status_read(
     session: Session,
     contract_id: int,
@@ -1266,6 +1377,35 @@ def _clause_status_read(
         ),
         None,
     )
+    current_read = None
+    if current is not None:
+        current_read = ContractVersionClauseAnalysisRead.model_validate(current)
+        coverage = assess_source_coverage(extraction.blocks, current.clauses)
+        current_read = current_read.model_copy(
+            update={
+                "source_coverage_status": coverage.status,
+                "source_coverage_errors": list(coverage.errors),
+                "source_coverage": [
+                    ContractSourceBlockCoverageRead(
+                        source_block_id=item.source_block_id,
+                        block_index=item.block_index,
+                        page_number=item.page_number,
+                        text_length=item.text_length,
+                        represented_ranges=[
+                            ContractSourceCoverageRangeRead(**vars(value))
+                            for value in item.represented_ranges
+                        ],
+                        unassigned_ranges=[
+                            ContractSourceCoverageRangeRead(**vars(value))
+                            for value in item.unassigned_ranges
+                        ],
+                        uncovered_ranges=list(item.uncovered_ranges),
+                        uncovered_non_whitespace_char_count=item.uncovered_non_whitespace_char_count,
+                    )
+                    for item in coverage.blocks
+                ],
+            }
+        )
     return ContractVersionClauseStatusRead(
         contract_id=contract_id,
         version_id=version.id,
@@ -1273,11 +1413,7 @@ def _clause_status_read(
         status=latest.status if latest is not None else ClauseAnalysisStatus.PENDING,
         latest_attempt_id=latest.id if latest is not None else None,
         failure_detail=latest.failure_detail if latest is not None else None,
-        current_analysis=(
-            ContractVersionClauseAnalysisRead.model_validate(current)
-            if current is not None
-            else None
-        ),
+        current_analysis=current_read,
     )
 
 
@@ -1304,7 +1440,10 @@ def _completed_version_extraction(
         raise HTTPException(status_code=409, detail="Document extraction has not started.")
     if version.processing_status is DocumentProcessingStatus.PROCESSING:
         raise HTTPException(status_code=409, detail="Document extraction is in progress.")
-    if version.processing_status is DocumentProcessingStatus.FAILED:
+    if (
+        version.processing_status is DocumentProcessingStatus.FAILED
+        and version.current_extraction_id is None
+    ):
         raise HTTPException(
             status_code=422,
             detail=version.processing_error or "Document extraction failed.",
@@ -1312,7 +1451,7 @@ def _completed_version_extraction(
     extraction = session.scalar(
         select(ContractVersionExtraction)
         .options(selectinload(ContractVersionExtraction.blocks))
-        .where(ContractVersionExtraction.contract_version_id == version.id)
+        .where(ContractVersionExtraction.id == version.current_extraction_id)
     )
     if (
         extraction is None

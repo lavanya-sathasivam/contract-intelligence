@@ -1,6 +1,7 @@
 from app.models.client import Client
 from app.models.contract import (
     ClauseAnalysisStatus,
+    ClauseCategory,
     ClauseClassificationStatus,
     ClauseSegmentType,
     Contract,
@@ -29,6 +30,7 @@ from app.models.taxonomy import Category, Tag, contract_tags
 
 __all__ = [
     "ClauseAnalysisStatus",
+    "ClauseCategory",
     "ClauseClassificationStatus",
     "ClauseSegmentType",
     "Category",

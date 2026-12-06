@@ -60,13 +60,38 @@ class ContractClauseRead(BaseModel):
     clause_number: str | None
     heading: str | None
     text: str
+    # Keep legacy M1 category values readable; M3 writes values from ClauseCategory.
     category: str | None
+    classification_rule: str | None
+    classification_evidence: str | None
+    boundary_rule: str | None
+    boundary_evidence: str | None
+    boundary_uncertainty_reason: str | None
     boundary_confidence: float
     classification_confidence: float | None
     uncertain: bool
     classification_status: ClauseClassificationStatus
     segment_type: ClauseSegmentType
     source_spans: list[ContractClauseSourceSpanRead]
+
+
+class ContractSourceCoverageRangeRead(BaseModel):
+    start_char: int
+    end_char: int
+    clause_id: int | None
+    source_order: int | None
+    segment_type: ClauseSegmentType | None
+
+
+class ContractSourceBlockCoverageRead(BaseModel):
+    source_block_id: int
+    block_index: int
+    page_number: int | None
+    text_length: int
+    represented_ranges: list[ContractSourceCoverageRangeRead]
+    unassigned_ranges: list[ContractSourceCoverageRangeRead]
+    uncovered_ranges: list[tuple[int, int]]
+    uncovered_non_whitespace_char_count: int
 
 
 class ContractVersionClauseAnalysisRead(BaseModel):
@@ -82,7 +107,12 @@ class ContractVersionClauseAnalysisRead(BaseModel):
     started_at: datetime
     completed_at: datetime | None
     failure_detail: str | None
+    classification_ruleset_version: str | None
+    classified_at: datetime | None
     clauses: list[ContractClauseRead]
+    source_coverage_status: str = "invalid"
+    source_coverage_errors: list[str] = Field(default_factory=list)
+    source_coverage: list[ContractSourceBlockCoverageRead] = Field(default_factory=list)
 
 
 class ContractVersionClauseStatusRead(BaseModel):

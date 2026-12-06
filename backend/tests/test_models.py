@@ -119,7 +119,8 @@ def _clause_analysis_fixture(session: Session):
     )
     contract.versions.append(version)
     extraction = ContractVersionExtraction()
-    version.extraction = extraction
+    version.extractions.append(extraction)
+    version.current_extraction = extraction
     block = ContractExtractionBlock(
         block_index=0, block_type=ExtractionBlockType.PAGE, page_number=1, text="A😀B clause text"
     )
@@ -217,8 +218,9 @@ def test_clause_analysis_rejects_cross_version_extraction():
         source_version = ContractVersion(version_number=1, original_filename="source.pdf", storage_key="source/1.pdf", content_type="application/pdf", file_size=100, sha256="e" * 64)
         contract.versions.append(version)
         other_contract.versions.append(source_version)
-        extraction = ContractVersionExtraction(contract_version_id=None)
-        source_version.extraction = extraction
+        extraction = ContractVersionExtraction()
+        source_version.extractions.append(extraction)
+        source_version.current_extraction = extraction
         session.add_all([contract, other_contract])
         session.flush()
         analysis = ContractVersionClauseAnalysis(

@@ -2,7 +2,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.clause_segmentation import ClauseSegmentationError, identify_clause_segments
+from app.clause_segmentation import (
+    ClauseSegmentationError,
+    assess_source_coverage,
+    identify_clause_segments,
+)
 from app.models.contract import StructureElementType
 
 
@@ -94,3 +98,87 @@ def test_structure_element_with_foreign_source_block_is_rejected():
             [block(40, 0, "1. Payment")],
             [element(999, "1. Payment", StructureElementType.SECTION, number="1")],
         )
+
+
+def test_boundary_evidence_and_incomplete_heading_are_explicit():
+    segments = identify_clause_segments(
+        [block(50, 0, "1. PAYMENT\nFees are due monthly.\n\n2. The provider shall maintain insurance.")]
+    )
+    assert segments[0].boundary_rule == "plausible_numbered_heading_without_structure"
+    assert segments[0].boundary_evidence == "1. PAYMENT"
+    assert segments[0].uncertain is True
+    assert "not_conclusive" in segments[0].boundary_uncertainty_reason
+    assert segments[1].segment_type == "unassigned"
+    assert segments[1].boundary_rule == "weak_numbered_paragraph_retained_unassigned"
+
+    incomplete = identify_clause_segments([block(51, 0, "Confidentiality")])[0]
+    assert incomplete.boundary_rule == "recognized_contract_heading"
+    assert incomplete.uncertain is True
+    assert incomplete.boundary_uncertainty_reason == "heading_has_no_following_provision_text"
+
+
+def test_source_coverage_reports_unassigned_ranges_across_original_unicode_blocks():
+    first = block(60, 0, "Preamble 😀 retained.\n1. PAYMENT\nInvoice due 😀.")
+    second = block(61, 1, "Further payment terms continue.")
+    segments = identify_clause_segments([first, second])
+    coverage = assess_source_coverage([first, second], segments)
+
+    assert coverage.status == "has_unassigned"
+    assert coverage.errors == ()
+    assert coverage.blocks[0].page_number == 1
+    assert coverage.blocks[1].page_number == 2
+    assert coverage.blocks[0].text_length == len(first.text)
+    assert coverage.blocks[0].unassigned_ranges
+    assert coverage.blocks[1].represented_ranges[0].segment_type == "clause"
+    assert coverage.blocks[0].uncovered_non_whitespace_char_count == 0
+
+
+def test_source_coverage_detects_overlapping_missing_invalid_and_mismatched_spans():
+    source = block(70, 0, "alpha beta gamma")
+    overlapping = SimpleNamespace(
+        id=1,
+        source_order=0,
+        text="alpha beta",
+        segment_type="clause",
+        source_spans=[SimpleNamespace(source_block_id=70, start_char=0, end_char=10, span_order=0)],
+    )
+    second = SimpleNamespace(
+        id=2,
+        source_order=1,
+        text="beta gamma",
+        segment_type="clause",
+        source_spans=[SimpleNamespace(source_block_id=70, start_char=6, end_char=16, span_order=0)],
+    )
+    missing = SimpleNamespace(
+        id=3, source_order=2, text="no evidence", segment_type="clause", source_spans=[]
+    )
+    invalid = SimpleNamespace(
+        id=4,
+        source_order=3,
+        text="wrong text",
+        segment_type="clause",
+        source_spans=[SimpleNamespace(source_block_id=70, start_char=0, end_char=99, span_order=0)],
+    )
+    coverage = assess_source_coverage([source], [overlapping, second, missing, invalid])
+
+    assert coverage.status == "invalid"
+    assert any(error.startswith("overlapping_source_ranges:") for error in coverage.errors)
+    assert any(error.startswith("clause_without_source_span:") for error in coverage.errors)
+    assert any(error.startswith("invalid_source_range:") for error in coverage.errors)
+
+
+def test_source_coverage_identifies_non_whitespace_text_left_unrepresented():
+    source = block(80, 0, "alpha beta")
+    only_first_word = SimpleNamespace(
+        id=1,
+        source_order=0,
+        text="alpha",
+        segment_type="clause",
+        source_spans=[SimpleNamespace(source_block_id=80, start_char=0, end_char=5, span_order=0)],
+    )
+    coverage = assess_source_coverage([source], [only_first_word])
+
+    assert coverage.status == "has_gaps"
+    assert coverage.errors == ()
+    assert coverage.blocks[0].uncovered_non_whitespace_char_count == 4
+    assert coverage.blocks[0].uncovered_ranges == ((6, 10),)
