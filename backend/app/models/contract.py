@@ -8,7 +8,9 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Integer,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -69,6 +71,23 @@ class ExtractionQualityLevel(str, enum.Enum):
 class QualityWarningSeverity(str, enum.Enum):
     WARNING = "warning"
     ERROR = "error"
+
+
+class ClauseAnalysisStatus(str, enum.Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ClauseClassificationStatus(str, enum.Enum):
+    CLASSIFIED = "classified"
+    UNCLASSIFIED = "unclassified"
+
+
+class ClauseSegmentType(str, enum.Enum):
+    CLAUSE = "clause"
+    UNASSIGNED = "unassigned"
 
 
 class Contract(Base):
@@ -180,10 +199,17 @@ class ContractVersion(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+    clause_analyses: Mapped[list["ContractVersionClauseAnalysis"]] = relationship(
+        back_populates="version", cascade="all, delete-orphan",
+        order_by="ContractVersionClauseAnalysis.id",
+    )
 
 
 class ContractVersionExtraction(Base):
     __tablename__ = "contract_version_extractions"
+    __table_args__ = (
+        Index("uq_extraction_id_version", "id", "contract_version_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     contract_version_id: Mapped[int] = mapped_column(
@@ -216,6 +242,9 @@ class ContractVersionExtraction(Base):
         back_populates="source_extraction",
         uselist=False,
     )
+    clause_analyses: Mapped[list["ContractVersionClauseAnalysis"]] = relationship(
+        back_populates="source_extraction", overlaps="version,clause_analyses"
+    )
 
 
 class ContractExtractionBlock(Base):
@@ -224,6 +253,7 @@ class ContractExtractionBlock(Base):
         UniqueConstraint(
             "extraction_id", "block_index", name="uq_contract_extraction_block_index"
         ),
+        Index("uq_extraction_block_id_extraction", "id", "extraction_id", unique=True),
         CheckConstraint("block_index >= 0", name="ck_extraction_block_index_nonnegative"),
         CheckConstraint(
             "block_type IN ('page', 'paragraph', 'table')",
@@ -268,6 +298,141 @@ class ContractExtractionBlock(Base):
     structure_elements: Mapped[list["ContractStructureElement"]] = relationship(
         back_populates="source_block"
     )
+    clause_source_spans: Mapped[list["ContractClauseSourceSpan"]] = relationship(
+        back_populates="source_block"
+    )
+
+
+class ContractVersionClauseAnalysis(Base):
+    __tablename__ = "contract_version_clause_analyses"
+    __table_args__ = (
+        UniqueConstraint("id", "contract_version_id", name="uq_clause_analysis_id_version"),
+        UniqueConstraint("id", "source_extraction_id", name="uq_clause_analysis_id_extraction"),
+        ForeignKeyConstraint(
+            ["source_extraction_id", "contract_version_id"],
+            ["contract_version_extractions.id", "contract_version_extractions.contract_version_id"],
+            name="fk_clause_analysis_extraction_version",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["source_structure_id", "contract_version_id"],
+            ["contract_version_structures.id", "contract_version_structures.contract_version_id"],
+            name="fk_clause_analysis_structure_version",
+        ),
+        ForeignKeyConstraint(
+            ["source_normalization_id", "contract_version_id"],
+            ["contract_version_normalizations.id", "contract_version_normalizations.contract_version_id"],
+            name="fk_clause_analysis_normalization_version",
+        ),
+        Index("ix_clause_analysis_version", "contract_version_id"),
+        Index("ix_clause_analysis_source_extraction", "source_extraction_id"),
+        CheckConstraint("status IN ('pending', 'processing', 'completed', 'failed')", name="ck_clause_analysis_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contract_version_id: Mapped[int] = mapped_column(ForeignKey("contract_versions.id", ondelete="CASCADE"), nullable=False)
+    source_extraction_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_structure_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_normalization_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ruleset_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[ClauseAnalysisStatus] = mapped_column(
+        Enum(ClauseAnalysisStatus, name="clause_analysis_status", native_enum=False,
+             values_callable=lambda values: [item.value for item in values], create_constraint=False, length=16),
+        nullable=False,
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    version: Mapped[ContractVersion] = relationship(
+        back_populates="clause_analyses", foreign_keys=[contract_version_id], overlaps="clause_analyses"
+    )
+    source_extraction: Mapped[ContractVersionExtraction] = relationship(
+        back_populates="clause_analyses", foreign_keys=[source_extraction_id], overlaps="version,clause_analyses"
+    )
+    clauses: Mapped[list["ContractClause"]] = relationship(
+        back_populates="analysis", cascade="all, delete-orphan", order_by="ContractClause.source_order"
+    )
+
+
+class ContractClause(Base):
+    __tablename__ = "contract_clauses"
+    __table_args__ = (
+        UniqueConstraint("analysis_id", "source_order", name="uq_clause_analysis_source_order"),
+        UniqueConstraint("id", "analysis_id", name="uq_clause_id_analysis"),
+        Index("ix_clause_analysis_order", "analysis_id", "source_order"),
+        Index("ix_clause_parent", "parent_clause_id"),
+        ForeignKeyConstraint(["parent_clause_id", "analysis_id"], ["contract_clauses.id", "contract_clauses.analysis_id"], name="fk_clause_parent_same_analysis", ondelete="CASCADE"),
+        CheckConstraint("source_order >= 0", name="ck_clause_source_order_nonnegative"),
+        CheckConstraint("hierarchy_level >= 0", name="ck_clause_hierarchy_level_nonnegative"),
+        CheckConstraint("boundary_confidence >= 0 AND boundary_confidence <= 1", name="ck_clause_boundary_confidence_range"),
+        CheckConstraint("classification_confidence IS NULL OR (classification_confidence >= 0 AND classification_confidence <= 1)", name="ck_clause_classification_confidence_range"),
+        CheckConstraint("classification_status IN ('classified', 'unclassified')", name="ck_clause_classification_status"),
+        CheckConstraint("segment_type IN ('clause', 'unassigned')", name="ck_clause_segment_type"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    analysis_id: Mapped[int] = mapped_column(ForeignKey("contract_version_clause_analyses.id", ondelete="CASCADE"), nullable=False)
+    parent_clause_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    hierarchy_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clause_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    heading: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    boundary_confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    classification_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    uncertain: Mapped[bool] = mapped_column(nullable=False, default=False)
+    classification_status: Mapped[ClauseClassificationStatus] = mapped_column(
+        Enum(ClauseClassificationStatus, name="clause_classification_status", native_enum=False,
+             values_callable=lambda values: [item.value for item in values], create_constraint=False, length=16), nullable=False,
+    )
+    segment_type: Mapped[ClauseSegmentType] = mapped_column(
+        Enum(ClauseSegmentType, name="clause_segment_type", native_enum=False,
+             values_callable=lambda values: [item.value for item in values], create_constraint=False, length=16),
+        nullable=False, default=ClauseSegmentType.CLAUSE, server_default=ClauseSegmentType.CLAUSE.value,
+    )
+
+    analysis: Mapped[ContractVersionClauseAnalysis] = relationship(back_populates="clauses")
+    parent: Mapped["ContractClause | None"] = relationship(
+        remote_side="ContractClause.id", back_populates="children", foreign_keys=[parent_clause_id], overlaps="analysis,clauses"
+    )
+    children: Mapped[list["ContractClause"]] = relationship(
+        back_populates="parent", foreign_keys=[parent_clause_id], overlaps="analysis,clauses"
+    )
+    source_spans: Mapped[list["ContractClauseSourceSpan"]] = relationship(
+        back_populates="clause", cascade="all, delete-orphan", order_by="ContractClauseSourceSpan.span_order"
+    )
+
+
+class ContractClauseSourceSpan(Base):
+    __tablename__ = "contract_clause_source_spans"
+    __table_args__ = (
+        ForeignKeyConstraint(["analysis_id", "source_extraction_id"], ["contract_version_clause_analyses.id", "contract_version_clause_analyses.source_extraction_id"], name="fk_clause_span_analysis_extraction", ondelete="CASCADE"),
+        ForeignKeyConstraint(["source_block_id", "source_extraction_id"], ["contract_extraction_blocks.id", "contract_extraction_blocks.extraction_id"], name="fk_clause_span_block_extraction", ondelete="CASCADE"),
+        ForeignKeyConstraint(["clause_id", "analysis_id"], ["contract_clauses.id", "contract_clauses.analysis_id"], name="fk_clause_span_clause_analysis", ondelete="CASCADE"),
+        UniqueConstraint("clause_id", "span_order", name="uq_clause_span_order"),
+        Index("ix_clause_span_source_block", "source_block_id"),
+        Index("ix_clause_span_extraction", "source_extraction_id"),
+        CheckConstraint("span_order >= 0", name="ck_clause_span_order_nonnegative"),
+        CheckConstraint("start_char >= 0 AND end_char > start_char", name="ck_clause_span_offsets_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    clause_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    analysis_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_extraction_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_block_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    span_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_char: Mapped[int] = mapped_column(Integer, nullable=False, comment="Zero-based Unicode code-point offset into original ContractExtractionBlock.text (inclusive).")
+    end_char: Mapped[int] = mapped_column(Integer, nullable=False, comment="Half-open end offset into original ContractExtractionBlock.text (exclusive); never an offset into normalized text.")
+    clause: Mapped[ContractClause] = relationship(back_populates="source_spans")
+    source_block: Mapped[ContractExtractionBlock] = relationship(back_populates="clause_source_spans")
+
+    @property
+    def page_number(self) -> int | None:
+        """Page is inherited from the original extraction block; DOCX blocks remain null."""
+        return self.source_block.page_number
 
 
 class ContractVersionStructure(Base):
@@ -279,6 +444,7 @@ class ContractVersionStructure(Base):
         UniqueConstraint(
             "source_extraction_id", name="uq_contract_version_structure_extraction"
         ),
+        Index("uq_structure_id_version", "id", "contract_version_id", unique=True),
         CheckConstraint(
             "status IN ('processing', 'completed', 'failed')",
             name="ck_contract_structure_status",
@@ -436,6 +602,7 @@ class ContractVersionNormalization(Base):
             "source_structure_id",
             name="uq_contract_version_normalization_structure",
         ),
+        Index("uq_normalization_id_version", "id", "contract_version_id", unique=True),
         CheckConstraint(
             "status IN ('processing', 'completed', 'failed')",
             name="ck_contract_normalization_status",

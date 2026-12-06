@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session, selectinload
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.document_extraction import DocumentExtractionError, extract_document
+from app.clause_segmentation import (
+    CLAUSE_SEGMENTATION_RULESET_VERSION,
+    ClauseSegmentationError,
+    identify_clause_segments,
+)
 from app.document_structure import (
     StructureRecognitionError,
     recognize_document_structure,
@@ -28,6 +33,11 @@ from app.models import (
     Category,
     Client,
     Contract,
+    ClauseAnalysisStatus,
+    ClauseClassificationStatus,
+    ClauseSegmentType,
+    ContractClause,
+    ContractClauseSourceSpan,
     ContractExtractionBlock,
     ContractNormalizedBlock,
     ContractNormalizedBlockStructureElement,
@@ -35,6 +45,7 @@ from app.models import (
     ContractStructureElement,
     ContractStatus,
     ContractVersion,
+    ContractVersionClauseAnalysis,
     ContractVersionExtraction,
     ContractVersionNormalization,
     ContractVersionQualityAssessment,
@@ -62,6 +73,8 @@ from app.schemas import (
     ContractVersionNormalizationRead,
     ContractQualityWarningRead,
     ContractVersionQualityAssessmentRead,
+    ContractVersionClauseAnalysisRead,
+    ContractVersionClauseStatusRead,
     TagCreate,
     TagRead,
 )
@@ -569,6 +582,13 @@ def process_contract_version(
         )
 
     _invalidate_version_quality_results(session, version.id)
+    # Old clause spans point to the extraction blocks being replaced below.
+    # Delete those analyses atomically with successful extraction replacement.
+    session.execute(
+        delete(ContractVersionClauseAnalysis).where(
+            ContractVersionClauseAnalysis.contract_version_id == version.id
+        )
+    )
     session.execute(
         delete(ContractExtractionBlock).where(
             ContractExtractionBlock.extraction_id == extraction.id
@@ -1082,6 +1102,183 @@ def get_contract_version_quality(
             warnings=[],
         )
     return _quality_assessment_read(contract_id, version.id, assessment)
+
+
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/clauses",
+    response_model=ContractVersionClauseStatusRead,
+)
+def identify_contract_version_clauses(
+    contract_id: int,
+    version_id: int,
+    session: Database,
+    retry: bool = Query(default=False),
+) -> ContractVersionClauseStatusRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, lock_version=True
+    )
+    structure = _available_structure(session, version, extraction)
+    latest = session.scalar(
+        select(ContractVersionClauseAnalysis)
+        .where(ContractVersionClauseAnalysis.contract_version_id == version.id)
+        .order_by(ContractVersionClauseAnalysis.id.desc())
+        .with_for_update()
+    )
+    if latest is not None and latest.status is ClauseAnalysisStatus.PROCESSING:
+        raise HTTPException(status_code=409, detail="Clause identification is in progress.")
+    if (
+        not retry
+        and latest is not None
+        and latest.status is ClauseAnalysisStatus.COMPLETED
+        and latest.source_extraction_id == extraction.id
+        and latest.source_structure_id == (structure.id if structure else None)
+        and latest.ruleset_version == CLAUSE_SEGMENTATION_RULESET_VERSION
+        and not _result_is_stale(latest.completed_at, extraction.extracted_at)
+    ):
+        return _clause_status_read(session, contract_id, version, extraction)
+
+    analysis = ContractVersionClauseAnalysis(
+        contract_version_id=version.id,
+        source_extraction_id=extraction.id,
+        source_structure_id=structure.id if structure else None,
+        source_normalization_id=None,
+        ruleset_version=CLAUSE_SEGMENTATION_RULESET_VERSION,
+        status=ClauseAnalysisStatus.PROCESSING,
+        started_at=datetime.now(UTC),
+    )
+    session.add(analysis)
+    session.commit()
+
+    try:
+        segments = identify_clause_segments(
+            extraction.blocks,
+            structure.elements if structure is not None else (),
+        )
+        blocks_by_id = {block.id: block for block in extraction.blocks}
+        clauses: list[ContractClause] = []
+        for segment in segments:
+            clause = ContractClause(
+                analysis_id=analysis.id,
+                source_order=segment.source_order,
+                hierarchy_level=0,
+                clause_number=segment.clause_number,
+                heading=segment.heading,
+                text=segment.text,
+                category=None,
+                boundary_confidence=segment.boundary_confidence,
+                classification_confidence=None,
+                uncertain=segment.uncertain,
+                classification_status=ClauseClassificationStatus.UNCLASSIFIED,
+                segment_type=ClauseSegmentType(segment.segment_type),
+            )
+            for span in segment.spans:
+                source_block = blocks_by_id.get(span.source_block_id)
+                if (
+                    source_block is None
+                    or span.start_char < 0
+                    or span.end_char <= span.start_char
+                    or span.end_char > len(source_block.text)
+                ):
+                    raise ClauseSegmentationError(
+                        "A generated source span does not match the original extraction text."
+                    )
+                clause.source_spans.append(
+                    ContractClauseSourceSpan(
+                        analysis_id=analysis.id,
+                        source_extraction_id=extraction.id,
+                        source_block_id=source_block.id,
+                        span_order=span.span_order,
+                        start_char=span.start_char,
+                        end_char=span.end_char,
+                    )
+                )
+            clauses.append(clause)
+        session.add_all(clauses)
+        analysis.status = ClauseAnalysisStatus.COMPLETED
+        analysis.completed_at = datetime.now(UTC)
+        analysis.failure_detail = None
+        session.commit()
+    except Exception as error:
+        logger.exception(
+            "Clause identification failed for contract version %s.", version.id
+        )
+        session.rollback()
+        failed_analysis = session.get(ContractVersionClauseAnalysis, analysis.id)
+        if failed_analysis is None:
+            raise HTTPException(
+                status_code=500, detail="Clause identification failed."
+            ) from error
+        failed_analysis.status = ClauseAnalysisStatus.FAILED
+        failed_analysis.completed_at = datetime.now(UTC)
+        failed_analysis.failure_detail = "Clause identification could not be completed safely."
+        session.commit()
+        raise HTTPException(
+            status_code=422,
+            detail=failed_analysis.failure_detail,
+        ) from error
+
+    return _clause_status_read(session, contract_id, version, extraction)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/clauses",
+    response_model=ContractVersionClauseStatusRead,
+)
+def get_contract_version_clauses(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionClauseStatusRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id
+    )
+    structure = _available_structure(session, version, extraction)
+    return _clause_status_read(session, contract_id, version, extraction)
+
+
+def _clause_status_read(
+    session: Session,
+    contract_id: int,
+    version: ContractVersion,
+    extraction: ContractVersionExtraction,
+) -> ContractVersionClauseStatusRead:
+    analyses = list(
+        session.scalars(
+            select(ContractVersionClauseAnalysis)
+            .options(
+                selectinload(ContractVersionClauseAnalysis.clauses)
+                .selectinload(ContractClause.source_spans)
+                .selectinload(ContractClauseSourceSpan.source_block)
+            )
+            .where(ContractVersionClauseAnalysis.contract_version_id == version.id)
+            .order_by(ContractVersionClauseAnalysis.id.desc())
+        ).all()
+    )
+    latest = analyses[0] if analyses else None
+    if latest is not None and _result_is_stale(latest.started_at, extraction.extracted_at):
+        latest = None
+    current = next(
+        (
+            analysis
+            for analysis in analyses
+            if analysis.status is ClauseAnalysisStatus.COMPLETED
+            and analysis.source_extraction_id == extraction.id
+            and analysis.ruleset_version == CLAUSE_SEGMENTATION_RULESET_VERSION
+            and not _result_is_stale(analysis.completed_at, extraction.extracted_at)
+        ),
+        None,
+    )
+    return ContractVersionClauseStatusRead(
+        contract_id=contract_id,
+        version_id=version.id,
+        source_extraction_id=extraction.id,
+        status=latest.status if latest is not None else ClauseAnalysisStatus.PENDING,
+        latest_attempt_id=latest.id if latest is not None else None,
+        failure_detail=latest.failure_detail if latest is not None else None,
+        current_analysis=(
+            ContractVersionClauseAnalysisRead.model_validate(current)
+            if current is not None
+            else None
+        ),
+    )
 
 
 def _completed_version_extraction(

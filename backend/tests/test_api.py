@@ -15,15 +15,19 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.main import app
+from app import routes as api_routes
+from app.clause_segmentation import ClauseSegment, ClauseSourceSpan
 from app.models import (
     Category,
     Client,
     Contract,
+    ContractClause,
     ContractExtractionBlock,
     ContractNormalizedBlock,
     ContractQualityWarning,
     ContractStructureElement,
     ContractVersion,
+    ContractVersionClauseAnalysis,
     ContractVersionExtraction,
     ContractVersionNormalization,
     ContractVersionQualityAssessment,
@@ -1892,3 +1896,202 @@ def test_successful_reextraction_invalidates_derived_quality_results_only_on_suc
     assert client.post(f"{endpoint}/process").status_code == 200
     assert client.get(f"{endpoint}/normalization").json()["status"] == "pending"
     assert client.get(f"{endpoint}/quality").json()["status"] == "pending"
+
+
+def test_clause_api_segments_realistic_pdf_with_unassigned_intro_and_traceable_spans(api):
+    client, factory, _ = api
+    contents = pdf_bytes_with_pages(
+        [
+            [
+                "This Services Agreement is made by the parties on the effective date.",
+                "1. PAYMENT TERMS",
+                "Customer shall pay each undisputed invoice within thirty days.",
+                "Supplier shall deliver the services described in each statement of work.",
+            ],
+            [
+                "The payment and delivery duties continue during each renewal term.",
+                "2. CONFIDENTIALITY",
+                "Each party shall protect the other party's confidential information.",
+                "3. NOTICES",
+                "Notices must be sent by tracked delivery to the addresses above.",
+            ],
+        ]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+
+    response = client.post(f"{endpoint}/clauses")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "completed"
+    analysis = result["current_analysis"]
+    assert analysis["source_extraction_id"] > 0
+    assert analysis["source_structure_id"] is None
+    segments = analysis["clauses"]
+    assert [item["segment_type"] for item in segments] == [
+        "unassigned", "clause", "clause", "clause"
+    ]
+    assert segments[0]["text"].startswith("This Services Agreement")
+    assert [item["clause_number"] for item in segments] == [None, "1", "2", "3"]
+    assert "renewal term" in segments[1]["text"]
+    assert [span["page_number"] for span in segments[1]["source_spans"]] == [1, 2]
+    assert [span["page_number"] for span in segments[2]["source_spans"]] == [2]
+    assert segments[0]["classification_status"] == "unclassified"
+    assert segments[0]["uncertain"] is True
+
+    with factory() as session:
+        extraction = session.scalar(
+            select(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        )
+        assert extraction is not None
+        for segment in segments:
+            for span in segment["source_spans"]:
+                source = session.get(ContractExtractionBlock, span["source_block_id"])
+                assert source is not None and source.extraction_id == extraction.id
+                assert 0 <= span["start_char"] < span["end_char"] <= len(source.text)
+                assert source.text[span["start_char"]:span["end_char"]]
+
+    repeated = client.post(f"{endpoint}/clauses").json()
+    assert repeated["current_analysis"]["id"] == analysis["id"]
+    assert len(repeated["current_analysis"]["clauses"]) == 4
+
+
+def test_clause_api_uses_docx_heading_style_and_null_pages(api):
+    client, _, _ = api
+    contract = upload_contract(
+        client, "agreement.docx", docx_bytes_with_structure()
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    result = client.post(f"{endpoint}/clauses")
+    assert result.status_code == 200, result.text
+    analysis = result.json()["current_analysis"]
+    assert analysis["source_structure_id"] is None
+    payment = next(item for item in analysis["clauses"] if item["clause_number"] == "1")
+    assert payment["heading"] == "Payment Terms"
+    assert payment["source_spans"]
+    assert all(span["page_number"] is None for clause in analysis["clauses"] for span in clause["source_spans"])
+
+
+def test_clause_failed_retry_keeps_previous_success_and_get_reports_both(api, monkeypatch):
+    client, factory, _ = api
+    contract = upload_contract(
+        client,
+        contents=pdf_bytes_with_text(
+            ["Preamble for the agreement.", "1. PAYMENT", "Payment is due within thirty days."]
+        ),
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    successful = client.post(f"{endpoint}/clauses").json()["current_analysis"]
+
+    def fail_segmentation(*_args, **_kwargs):
+        raise RuntimeError("internal storage path must not be disclosed")
+
+    monkeypatch.setattr(api_routes, "identify_clause_segments", fail_segmentation)
+    failed = client.post(f"{endpoint}/clauses?retry=true")
+    assert failed.status_code == 422
+    assert "internal storage path" not in failed.text
+    state = client.get(f"{endpoint}/clauses").json()
+    assert state["status"] == "failed"
+    assert state["current_analysis"]["id"] == successful["id"]
+    assert state["current_analysis"]["clauses"] == successful["clauses"]
+
+    with factory() as session:
+        analyses = list(
+            session.scalars(
+                select(ContractVersionClauseAnalysis).where(
+                    ContractVersionClauseAnalysis.contract_version_id == version["id"]
+                )
+            ).all()
+        )
+        assert len(analyses) == 2
+        assert sum(item.status.value == "completed" for item in analyses) == 1
+        assert sum(item.status.value == "failed" for item in analyses) == 1
+
+
+def test_clause_api_rejects_invalid_span_before_persisting_and_is_version_scoped(api, monkeypatch):
+    client, factory, _ = api
+    contract = upload_contract(
+        client, contents=pdf_bytes_with_text(["1. PAYMENT", "Fees are due."])
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+
+    def invalid_segments(blocks, _elements=()):
+        return [ClauseSegment(
+            segment_type="clause", source_order=0, text="invalid", clause_number="1",
+            heading="Payment", boundary_confidence=0.9, uncertain=False,
+            spans=(ClauseSourceSpan(source_block_id=blocks[0].id, start_char=0,
+                                    end_char=len(blocks[0].text) + 1, span_order=0),),
+        )]
+
+    monkeypatch.setattr(api_routes, "identify_clause_segments", invalid_segments)
+    response = client.post(f"{endpoint}/clauses")
+    assert response.status_code == 422
+    state = client.get(f"{endpoint}/clauses").json()
+    assert state["status"] == "failed"
+    assert state["current_analysis"] is None
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ContractClause)) == 0
+
+    wrong_contract = upload_contract(client, contents=PDF_BYTES).json()
+    wrong = client.get(
+        f"/api/contracts/{wrong_contract['id']}/versions/{version['id']}/clauses"
+    )
+    assert wrong.status_code == 404
+
+
+def test_clause_analysis_is_isolated_between_versions_of_one_contract(api):
+    client, factory, _ = api
+    contract = upload_contract(
+        client, contents=pdf_bytes_with_text(["1. PAYMENT", "Pay within thirty days."])
+    ).json()
+    first = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    second_response = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        files={"file": ("agreement-v2.pdf", pdf_bytes_with_text(["1. NOTICES", "Send notice in writing."]), "application/pdf")},
+    )
+    assert second_response.status_code == 201, second_response.text
+    second = second_response.json()
+
+    for item in (first, second):
+        endpoint = f"/api/contracts/{contract['id']}/versions/{item['id']}"
+        assert client.post(f"{endpoint}/process").status_code == 200
+        assert client.post(f"{endpoint}/clauses").json()["status"] == "completed"
+
+    with factory() as session:
+        analyses = list(session.scalars(select(ContractVersionClauseAnalysis)).all())
+        assert {analysis.contract_version_id for analysis in analyses} == {first["id"], second["id"]}
+
+
+def test_successful_reextraction_removes_stale_clause_results_atomically(api):
+    client, factory, storage_root = api
+    original = pdf_bytes_with_text(["1. PAYMENT", "Payment is due within thirty days."])
+    contract = upload_contract(client, contents=original).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    first = client.post(f"{endpoint}/clauses").json()["current_analysis"]
+    path = stored_path_for(factory, storage_root, version["id"])
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.FAILED
+        session.commit()
+
+    replacement = pdf_bytes_with_text(["1. NOTICES", "Notice must be delivered in writing."])
+    path.write_bytes(replacement)
+    assert client.post(f"{endpoint}/process").status_code == 200
+    state = client.get(f"{endpoint}/clauses").json()
+    assert state["status"] == "pending"
+    assert state["current_analysis"] is None
+    with factory() as session:
+        assert session.get(ContractVersionClauseAnalysis, first["id"]) is None

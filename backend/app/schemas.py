@@ -3,8 +3,12 @@ from datetime import date, datetime
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import model_validator
 
 from app.models.contract import (
+    ClauseAnalysisStatus,
+    ClauseClassificationStatus,
+    ClauseSegmentType,
     ContractStatus,
     DocumentProcessingStatus,
     ExtractionBlockType,
@@ -13,6 +17,82 @@ from app.models.contract import (
     StructureElementType,
     StructureRecognitionStatus,
 )
+
+
+class ContractClauseSourceSpanRead(BaseModel):
+    """Offsets are zero-based Unicode code points into original block text; end is exclusive."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_block_id: int
+    span_order: int
+    start_char: int
+    end_char: int
+    page_number: int | None
+
+
+class ContractClauseSourceSpanInput(BaseModel):
+    """Half-open offsets into the original block, measured in Unicode code points."""
+    source_block_id: int = Field(ge=1)
+    span_order: int = Field(ge=0)
+    start_char: int = Field(ge=0)
+    end_char: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def non_empty_range(self):
+        if self.end_char <= self.start_char:
+            raise ValueError("end_char must be greater than start_char")
+        return self
+
+    def validate_original_text(self, text: str) -> "ContractClauseSourceSpanInput":
+        if self.end_char > len(text):
+            raise ValueError("end_char exceeds the original extraction block text length")
+        return self
+
+
+class ContractClauseRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    parent_clause_id: int | None
+    source_order: int
+    hierarchy_level: int
+    clause_number: str | None
+    heading: str | None
+    text: str
+    category: str | None
+    boundary_confidence: float
+    classification_confidence: float | None
+    uncertain: bool
+    classification_status: ClauseClassificationStatus
+    segment_type: ClauseSegmentType
+    source_spans: list[ContractClauseSourceSpanRead]
+
+
+class ContractVersionClauseAnalysisRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    contract_version_id: int
+    source_extraction_id: int
+    source_structure_id: int | None
+    source_normalization_id: int | None
+    ruleset_version: str
+    status: ClauseAnalysisStatus
+    started_at: datetime
+    completed_at: datetime | None
+    failure_detail: str | None
+    clauses: list[ContractClauseRead]
+
+
+class ContractVersionClauseStatusRead(BaseModel):
+    contract_id: int
+    version_id: int
+    source_extraction_id: int
+    status: ClauseAnalysisStatus
+    latest_attempt_id: int | None
+    failure_detail: str | None
+    current_analysis: ContractVersionClauseAnalysisRead | None
 
 
 NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]

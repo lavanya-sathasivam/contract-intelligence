@@ -1,6 +1,11 @@
 from app.models.client import Client
 from app.models.contract import (
+    ClauseAnalysisStatus,
+    ClauseClassificationStatus,
+    ClauseSegmentType,
     Contract,
+    ContractClause,
+    ContractClauseSourceSpan,
     ContractExtractionBlock,
     ContractNormalizedBlock,
     ContractNormalizedBlockStructureElement,
@@ -8,6 +13,7 @@ from app.models.contract import (
     ContractStructureElement,
     ContractStatus,
     ContractVersion,
+    ContractVersionClauseAnalysis,
     ContractVersionExtraction,
     ContractVersionNormalization,
     ContractVersionQualityAssessment,
@@ -22,9 +28,14 @@ from app.models.contract import (
 from app.models.taxonomy import Category, Tag, contract_tags
 
 __all__ = [
+    "ClauseAnalysisStatus",
+    "ClauseClassificationStatus",
+    "ClauseSegmentType",
     "Category",
     "Client",
     "Contract",
+    "ContractClause",
+    "ContractClauseSourceSpan",
     "ContractExtractionBlock",
     "ContractNormalizedBlock",
     "ContractNormalizedBlockStructureElement",
@@ -32,6 +43,7 @@ __all__ = [
     "ContractStructureElement",
     "ContractStatus",
     "ContractVersion",
+    "ContractVersionClauseAnalysis",
     "ContractVersionExtraction",
     "ContractVersionNormalization",
     "ContractVersionQualityAssessment",
