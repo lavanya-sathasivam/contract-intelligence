@@ -83,6 +83,93 @@ export interface ContractVersionExtractionRead {
   blocks: ExtractedTextBlockRead[];
 }
 
+export type StructureElementType =
+  | "title"
+  | "heading"
+  | "section"
+  | "subsection"
+  | "paragraph"
+  | "numbered_list"
+  | "bulleted_list"
+  | "table"
+  | "unclassified";
+
+export interface ContractStructureElementRead {
+  id: number;
+  source_block_id: number;
+  block_order: number;
+  element_order: number;
+  element_type: StructureElementType;
+  text: string;
+  section_number: string | null;
+  parent_id: number | null;
+  hierarchy_level: number;
+  page_number: number | null;
+  confidence: number;
+  uncertain: boolean;
+}
+
+export interface ContractVersionStructureRead {
+  contract_id: number;
+  version_id: number;
+  source_extraction_id: number;
+  status: "pending" | "processing" | "completed" | "failed";
+  error: string | null;
+  started_at: string | null;
+  recognized_at: string | null;
+  elements: ContractStructureElementRead[];
+}
+
+export interface ContractNormalizedBlockRead {
+  id: number;
+  source_extraction_block_id: number;
+  unit_index: number;
+  block_order: number;
+  block_type: "page" | "paragraph" | "table";
+  page_number: number | null;
+  normalized_text: string;
+  source_structure_element_ids: number[];
+}
+
+export interface ContractVersionNormalizationRead {
+  contract_id: number;
+  version_id: number;
+  source_extraction_id: number;
+  source_structure_id: number | null;
+  status: DocumentProcessingStatus;
+  error: string | null;
+  ruleset_version: string;
+  started_at: string | null;
+  completed_at: string | null;
+  blocks: ContractNormalizedBlockRead[];
+}
+
+export interface ContractQualityWarningRead {
+  id: number;
+  warning_index: number;
+  code: string;
+  severity: "warning" | "error";
+  explanation: string;
+  source_extraction_block_id: number | null;
+  page_number: number | null;
+}
+
+export interface ContractVersionQualityAssessmentRead {
+  contract_id: number;
+  version_id: number;
+  source_extraction_id: number;
+  source_structure_id: number | null;
+  status: DocumentProcessingStatus;
+  quality_level: "clear" | "warnings" | "insufficient" | null;
+  error: string | null;
+  block_count: number | null;
+  non_whitespace_char_count: number | null;
+  started_at: string | null;
+  assessed_at: string | null;
+  scope_note: string;
+  warnings: ContractQualityWarningRead[];
+}
+
 export type SuggestionStatus = "suggested" | "unavailable" | "ambiguous";
 
 export interface TextFieldSuggestion {

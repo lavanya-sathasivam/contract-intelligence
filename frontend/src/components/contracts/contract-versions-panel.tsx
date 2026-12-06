@@ -7,6 +7,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from "react";
+import Link from "next/link";
 import { ApiError } from "@/lib/api/client";
 import {
   downloadContractVersion,
@@ -386,6 +387,7 @@ export function ContractVersionsPanel({
             <div className="mt-3 space-y-3">
               {currentVersion && (
                 <VersionCard
+                  contractId={contractId}
                   version={currentVersion}
                   current
                   downloading={downloadingTarget === "current"}
@@ -398,6 +400,7 @@ export function ContractVersionsPanel({
               )}
               {previousVersions.map((version) => (
                 <VersionCard
+                  contractId={contractId}
                   key={version.id}
                   version={version}
                   current={false}
@@ -439,6 +442,7 @@ export function ContractVersionsPanel({
 }
 
 function VersionCard({
+  contractId,
   version,
   current,
   downloading,
@@ -448,6 +452,7 @@ function VersionCard({
   processingDisabled,
   onProcess,
 }: {
+  contractId: number;
   version: ContractVersionRead;
   current: boolean;
   downloading: boolean;
@@ -504,6 +509,12 @@ function VersionCard({
           )}
         </div>
         <div className="flex shrink-0 flex-wrap gap-2">
+          <Link
+            href={`/contracts/${contractId}/versions/${version.id}/understanding`}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-white"
+          >
+            Understand version {version.version_number}
+          </Link>
           <button
             type="button"
             disabled={downloadDisabled}

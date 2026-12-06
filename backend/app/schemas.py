@@ -8,6 +8,8 @@ from app.models.contract import (
     ContractStatus,
     DocumentProcessingStatus,
     ExtractionBlockType,
+    ExtractionQualityLevel,
+    QualityWarningSeverity,
     StructureElementType,
     StructureRecognitionStatus,
 )
@@ -155,6 +157,60 @@ class ContractVersionStructureRead(BaseModel):
     started_at: datetime | None
     recognized_at: datetime | None
     elements: list[ContractStructureElementRead]
+
+
+class ContractNormalizedBlockRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_extraction_block_id: int
+    unit_index: int
+    block_order: int
+    block_type: ExtractionBlockType
+    page_number: int | None
+    normalized_text: str
+    source_structure_element_ids: list[int]
+
+
+class ContractVersionNormalizationRead(BaseModel):
+    contract_id: int
+    version_id: int
+    source_extraction_id: int
+    source_structure_id: int | None
+    status: DocumentProcessingStatus
+    error: str | None
+    ruleset_version: str
+    started_at: datetime | None
+    completed_at: datetime | None
+    blocks: list[ContractNormalizedBlockRead]
+
+
+class ContractQualityWarningRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    warning_index: int
+    code: str
+    severity: QualityWarningSeverity
+    explanation: str
+    source_extraction_block_id: int | None
+    page_number: int | None
+
+
+class ContractVersionQualityAssessmentRead(BaseModel):
+    contract_id: int
+    version_id: int
+    source_extraction_id: int
+    source_structure_id: int | None
+    status: DocumentProcessingStatus
+    quality_level: ExtractionQualityLevel | None
+    error: str | None
+    block_count: int | None
+    non_whitespace_char_count: int | None
+    started_at: datetime | None
+    assessed_at: datetime | None
+    scope_note: str
+    warnings: list[ContractQualityWarningRead]
 
 
 class ContractRead(BaseModel):

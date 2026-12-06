@@ -183,6 +183,27 @@ def test_postgres_client_contract_version_and_download_workflow(postgres_api):
     )
     assert retrieved_structure.status_code == 200
     assert retrieved_structure.json() == structure.json()
+    normalized = client.post(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/normalize"
+    )
+    assert normalized.status_code == 200
+    assert normalized.json()["status"] == "completed"
+    assert normalized.json()["source_structure_id"] is not None
+    assert normalized.json()["blocks"][0]["source_structure_element_ids"]
+    retrieved_normalization = client.get(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/normalization"
+    )
+    assert retrieved_normalization.status_code == 200
+    assert retrieved_normalization.json() == normalized.json()
+    quality = client.post(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/quality"
+    )
+    assert quality.status_code == 200
+    assert quality.json()["status"] == "completed"
+    assert quality.json()["quality_level"] == "warnings"
+    assert client.get(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/quality"
+    ).json() == quality.json()
     versions = client.get(f"/api/contracts/{contract_id}/versions").json()
     assert [version["processing_status"] for version in versions] == [
         "completed",

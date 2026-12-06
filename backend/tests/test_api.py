@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -20,9 +20,13 @@ from app.models import (
     Client,
     Contract,
     ContractExtractionBlock,
+    ContractNormalizedBlock,
+    ContractQualityWarning,
     ContractStructureElement,
     ContractVersion,
     ContractVersionExtraction,
+    ContractVersionNormalization,
+    ContractVersionQualityAssessment,
     ContractVersionStructure,
     DocumentProcessingStatus,
     StructureRecognitionStatus,
@@ -1480,3 +1484,411 @@ def test_structure_reports_processing_and_failed_extraction_states(api):
     ):
         assert response.status_code == 422
         assert response.json()["detail"] == "The source document could not be read."
+
+
+def test_normalization_uses_structure_links_and_reprocesses_without_duplicates(api):
+    client, factory, _ = api
+    contents = docx_bytes_with_structure()
+    contract = upload_contract(
+        client,
+        filename="normalization.docx",
+        contents=contents,
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    original_extraction = client.get(f"{endpoint}/extraction").json()
+    structure_response = client.post(f"{endpoint}/structure")
+    assert structure_response.status_code == 200
+
+    pending = client.get(f"{endpoint}/normalization")
+    assert pending.status_code == 200
+    assert pending.json()["status"] == "pending"
+    first = client.post(f"{endpoint}/normalize")
+
+    assert first.status_code == 200
+    result = first.json()
+    assert result["status"] == "completed"
+    assert result["ruleset_version"] == "1.0"
+    assert result["source_extraction_id"] > 0
+    assert result["source_structure_id"] is not None
+    assert [block["block_order"] for block in result["blocks"]] == list(range(7))
+    assert [block["normalized_text"] for block in result["blocks"]] == [
+        "Agreement Title",
+        "1. Payment Terms",
+        "Payment must be made within thirty days.",
+        "1.1 Due Date",
+        "First bullet",
+        "Table cell",
+        "First numbered item",
+    ]
+    assert all(block["source_structure_element_ids"] for block in result["blocks"])
+    assert client.get(f"{endpoint}/normalization").json() == result
+    assert client.get(f"{endpoint}/extraction").json()["blocks"] == original_extraction[
+        "blocks"
+    ]
+
+    repeated = client.post(f"{endpoint}/normalize")
+    assert repeated.status_code == 200
+    assert [block["normalized_text"] for block in repeated.json()["blocks"]] == [
+        block["normalized_text"] for block in result["blocks"]
+    ]
+    with factory() as session:
+        normalization = session.scalar(
+            select(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        )
+        structure = session.scalar(
+            select(ContractVersionStructure).where(
+                ContractVersionStructure.contract_version_id == version["id"]
+            )
+        )
+        assert normalization is not None and structure is not None
+        assert normalization.source_structure_id == structure.id
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count()).select_from(ContractNormalizedBlock).where(
+                ContractNormalizedBlock.normalization_id == normalization.id
+            )
+        ) == 7
+
+
+def test_normalization_isolated_by_version_and_does_not_require_structure(api):
+    client, factory, _ = api
+    contract = upload_contract(
+        client,
+        contents=pdf_bytes_with_text(["First version text."]),
+    ).json()
+    first = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    second_upload = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        files={
+            "file": (
+                "second.docx",
+                docx_bytes_with_table(),
+                "application/octet-stream",
+            )
+        },
+    )
+    assert second_upload.status_code == 201
+    second = second_upload.json()
+
+    results = []
+    for version in (first, second):
+        endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+        assert client.post(f"{endpoint}/process").status_code == 200
+        response = client.post(f"{endpoint}/normalize")
+        assert response.status_code == 200
+        results.append(response.json())
+
+    assert [result["version_id"] for result in results] == [first["id"], second["id"]]
+    assert results[0]["source_extraction_id"] != results[1]["source_extraction_id"]
+    assert all(result["source_structure_id"] is None for result in results)
+    assert results[0]["blocks"][0]["normalized_text"].strip() == "First version text."
+    assert results[1]["blocks"][1]["normalized_text"] == "Cell A\tCell B"
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionNormalization)
+        ) == 2
+
+
+def test_failed_normalization_retry_keeps_last_successful_content(api, monkeypatch):
+    import app.routes as routes
+    from app.document_normalization import TextNormalizationError
+
+    client, factory, _ = api
+    contract = upload_contract(
+        client,
+        contents=pdf_bytes_with_text(["Initial normalized paragraph."]),
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    first = client.post(f"{endpoint}/normalize")
+    assert first.status_code == 200
+    original_blocks = first.json()["blocks"]
+    original_normalizer = routes.normalize_extraction_blocks
+
+    def fail_normalization(*_args, **_kwargs):
+        assert len(_args) == 2 and not _kwargs
+        raise TextNormalizationError("Text normalization could not be completed.")
+
+    monkeypatch.setattr(routes, "normalize_extraction_blocks", fail_normalization)
+    failed = client.post(f"{endpoint}/normalize")
+
+    assert failed.status_code == 422
+    assert failed.json()["detail"] == "Text normalization could not be completed."
+    failed_result = client.get(f"{endpoint}/normalization").json()
+    assert failed_result["status"] == "failed"
+    assert failed_result["completed_at"] is not None
+    assert failed_result["blocks"] == original_blocks
+
+    monkeypatch.setattr(routes, "normalize_extraction_blocks", original_normalizer)
+    retried = client.post(f"{endpoint}/normalize")
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "completed"
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        ) == 1
+        normalization = session.scalar(
+            select(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        )
+        assert normalization is not None
+        assert session.scalar(
+            select(func.count()).select_from(ContractNormalizedBlock).where(
+                ContractNormalizedBlock.normalization_id == normalization.id
+            )
+        ) == len(original_blocks)
+
+
+def test_quality_assessment_reports_extraction_warnings_and_retrieves_them(api):
+    client, factory, _ = api
+    contents = pdf_bytes_with_pages(
+        [["Short text."], [], ["Another short page."]]
+    )
+    contract = upload_contract(client, contents=contents).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+
+    pending = client.get(f"{endpoint}/quality")
+    assert pending.status_code == 200
+    assert pending.json()["status"] == "pending"
+    assert pending.json()["quality_level"] is None
+
+    with factory() as session:
+        blocks = list(
+            session.scalars(
+                select(ContractExtractionBlock)
+                .join(ContractVersionExtraction)
+                .where(ContractVersionExtraction.contract_version_id == version["id"])
+                .order_by(ContractExtractionBlock.block_index)
+            )
+        )
+        assert len(blocks) == 3
+        blocks[0].text = "A\ufffd\x00" + (" " * 70) + "end"
+        blocks[2].block_index = 3
+        blocks[2].page_number = 4
+        session.commit()
+
+    response = client.post(f"{endpoint}/quality")
+
+    assert response.status_code == 200
+    result = response.json()
+    warning_codes = {warning["code"] for warning in result["warnings"]}
+    assert result["status"] == "completed"
+    assert result["quality_level"] == "warnings"
+    assert result["block_count"] == 3
+    assert result["non_whitespace_char_count"] < 100
+    assert {
+        "NEAR_EMPTY_CONTENT",
+        "MISSING_BLOCKS",
+        "MISSING_PAGE",
+        "EMPTY_PAGE",
+        "REPLACEMENT_CHARACTERS",
+        "INVALID_CONTROL_CHARACTERS",
+        "EXCESSIVE_WHITESPACE",
+    }.issubset(warning_codes)
+    assert all(
+        warning["page_number"] is not None
+        for warning in result["warnings"]
+        if warning["source_extraction_block_id"] is not None
+        and warning["code"] in {"EMPTY_PAGE", "MISSING_PAGE"}
+    )
+    assert "legal completeness" in result["scope_note"]
+    assert client.get(f"{endpoint}/quality").json() == result
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionQualityAssessment).where(
+                ContractVersionQualityAssessment.contract_version_id == version["id"]
+            )
+        ) == 1
+        assessment = session.scalar(
+            select(ContractVersionQualityAssessment).where(
+                ContractVersionQualityAssessment.contract_version_id == version["id"]
+            )
+        )
+        assert assessment is not None
+        assert session.scalar(
+            select(func.count()).select_from(ContractQualityWarning).where(
+                ContractQualityWarning.assessment_id == assessment.id
+            )
+        ) == len(result["warnings"])
+
+
+def test_quality_assessment_flags_empty_extraction_without_pretending_accuracy(api):
+    client, factory, _ = api
+    contract = upload_contract(
+        client, contents=pdf_bytes_with_text(["Some extraction text."])
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    with factory() as session:
+        extraction = session.scalar(
+            select(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        )
+        assert extraction is not None
+        session.execute(
+            delete(ContractExtractionBlock).where(
+                ContractExtractionBlock.extraction_id == extraction.id
+            )
+        )
+        session.commit()
+
+    response = client.post(f"{endpoint}/quality")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["quality_level"] == "insufficient"
+    assert result["block_count"] == 0
+    assert {warning["code"] for warning in result["warnings"]} == {
+        "NO_EXTRACTION_BLOCKS",
+        "EMPTY_CONTENT",
+    }
+
+
+def test_quality_retry_preserves_previous_assessment_on_failure(api, monkeypatch):
+    import app.routes as routes
+    from app.document_normalization import ExtractionQualityError
+
+    client, _, _ = api
+    contract = upload_contract(
+        client, contents=pdf_bytes_with_text(["Short but readable text."])
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    first = client.post(f"{endpoint}/quality")
+    assert first.status_code == 200
+    original_warnings = first.json()["warnings"]
+    original_assessor = routes.assess_extraction_quality
+
+    def fail_assessment(*_args, **_kwargs):
+        assert len(_args) == 2 and not _kwargs
+        raise ExtractionQualityError("Extraction quality could not be assessed.")
+
+    monkeypatch.setattr(routes, "assess_extraction_quality", fail_assessment)
+    failed = client.post(f"{endpoint}/quality")
+
+    assert failed.status_code == 422
+    result = client.get(f"{endpoint}/quality").json()
+    assert result["status"] == "failed"
+    assert result["error"] == "Extraction quality could not be assessed."
+    assert result["warnings"] == original_warnings
+    assert result["assessed_at"] == first.json()["assessed_at"]
+
+    monkeypatch.setattr(routes, "assess_extraction_quality", original_assessor)
+    retried = client.post(f"{endpoint}/quality")
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "completed"
+
+
+def test_normalization_and_quality_report_processing_states_and_reject_duplicate_runs(api):
+    client, factory, _ = api
+    contract = upload_contract(
+        client, contents=pdf_bytes_with_text(["Readable contract text."])
+    ).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    assert client.post(f"{endpoint}/normalize").status_code == 200
+    assert client.post(f"{endpoint}/quality").status_code == 200
+
+    with factory() as session:
+        normalization = session.scalar(
+            select(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        )
+        assessment = session.scalar(
+            select(ContractVersionQualityAssessment).where(
+                ContractVersionQualityAssessment.contract_version_id
+                == version["id"]
+            )
+        )
+        assert normalization is not None and assessment is not None
+        normalization.status = DocumentProcessingStatus.PROCESSING
+        assessment.status = DocumentProcessingStatus.PROCESSING
+        session.commit()
+
+    assert client.get(f"{endpoint}/normalization").json()["status"] == "processing"
+    assert client.get(f"{endpoint}/quality").json()["status"] == "processing"
+    assert client.post(f"{endpoint}/normalize").status_code == 409
+    assert client.post(f"{endpoint}/quality").status_code == 409
+
+
+def test_normalization_and_quality_api_reject_invalid_contract_version_pairs(api):
+    client, _, _ = api
+    contract = upload_contract(client).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    other_contract = upload_contract(client).json()
+
+    for action in ("normalize", "normalization", "quality"):
+        missing_contract_url = (
+            f"/api/contracts/9999/versions/{version['id']}/{action}"
+        )
+        missing_contract = (
+            client.get(missing_contract_url)
+            if action == "normalization"
+            else client.post(missing_contract_url)
+        )
+        assert missing_contract.status_code == 404
+        response = (
+            client.get(
+                f"/api/contracts/{other_contract['id']}/versions/{version['id']}/{action}"
+            )
+            if action == "normalization"
+            else client.post(
+                f"/api/contracts/{other_contract['id']}/versions/{version['id']}/{action}"
+            )
+        )
+        assert response.status_code == 404
+
+
+def test_successful_reextraction_invalidates_derived_quality_results_only_on_success(api):
+    client, factory, storage_root = api
+    original = pdf_bytes_with_text(["Original source content."])
+    contract = upload_contract(client, contents=original).json()
+    version = client.get(f"/api/contracts/{contract['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{contract['id']}/versions/{version['id']}"
+    assert client.post(f"{endpoint}/process").status_code == 200
+    assert client.post(f"{endpoint}/normalize").status_code == 200
+    assert client.post(f"{endpoint}/quality").status_code == 200
+    stored_path = stored_path_for(factory, storage_root, version["id"])
+
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.FAILED
+        session.commit()
+    stored_path.write_bytes(b"corrupt")
+    assert client.post(f"{endpoint}/process").status_code == 422
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionNormalization).where(
+                ContractVersionNormalization.contract_version_id == version["id"]
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionQualityAssessment).where(
+                ContractVersionQualityAssessment.contract_version_id == version["id"]
+            )
+        ) == 1
+
+    stored_path.write_bytes(pdf_bytes_with_text(["Replacement source content."]))
+    assert client.post(f"{endpoint}/process").status_code == 200
+    assert client.get(f"{endpoint}/normalization").json()["status"] == "pending"
+    assert client.get(f"{endpoint}/quality").json()["status"] == "pending"

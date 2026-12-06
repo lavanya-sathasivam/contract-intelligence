@@ -4,10 +4,32 @@ import type {
   ContractListParams,
   ContractRead,
   ContractVersionExtractionRead,
+  ContractVersionNormalizationRead,
+  ContractVersionQualityAssessmentRead,
+  ContractVersionStructureRead,
   ContractTagUpdateInput,
   ContractUpdateInput,
   ContractVersionRead,
 } from "./types";
+
+function validateVersionIds(contractId: number, versionId: number): void {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(versionId) || versionId < 1) {
+    throw new RangeError("versionId must be a positive integer.");
+  }
+}
+
+function requireObject<T extends object>(
+  result: T | undefined,
+  message: string,
+): T {
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError(message, 200);
+  }
+  return result;
+}
 
 function buildContractQuery(params: ContractListParams): string {
   const query = new URLSearchParams();
@@ -150,6 +172,84 @@ export async function getContractVersionExtraction(
     throw new ApiError("The API returned invalid extracted content.", 200);
   }
   return result;
+}
+
+export async function getContractVersionStructure(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionStructureRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionStructureRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/structure`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid document structure.");
+}
+
+export async function recognizeContractVersionStructure(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionStructureRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionStructureRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/structure`,
+    { method: "POST", signal },
+  );
+  return requireObject(result, "The API returned invalid document structure.");
+}
+
+export async function getContractVersionNormalization(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionNormalizationRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionNormalizationRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/normalization`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid normalized text.");
+}
+
+export async function normalizeContractVersion(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionNormalizationRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionNormalizationRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/normalize`,
+    { method: "POST", signal },
+  );
+  return requireObject(result, "The API returned invalid normalized text.");
+}
+
+export async function getContractVersionQuality(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionQualityAssessmentRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionQualityAssessmentRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/quality`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid extraction quality.");
+}
+
+export async function assessContractVersionQuality(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionQualityAssessmentRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionQualityAssessmentRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/quality`,
+    { method: "POST", signal },
+  );
+  return requireObject(result, "The API returned invalid extraction quality.");
 }
 
 export function downloadOriginalContract(

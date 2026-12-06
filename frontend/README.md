@@ -30,6 +30,17 @@ Playwright starts the Next.js development server and uses the locally installed 
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Document understanding workspace
+
+Open a contract's version history and choose **Understand version** to view
+version-specific extracted text, recognized structure, normalized text, and
+quality findings. Processing actions call the corresponding backend endpoints;
+normalization requires completed extraction, quality requires completed
+normalization, and structure recognition is optional.
+
+The Playwright suite stubs API responses, including processing actions, so it
+checks UI behavior without connecting to a live backend or database.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

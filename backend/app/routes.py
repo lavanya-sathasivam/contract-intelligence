@@ -16,16 +16,28 @@ from app.document_structure import (
     StructureRecognitionError,
     recognize_document_structure,
 )
+from app.document_normalization import (
+    NORMALIZATION_RULESET_VERSION,
+    ExtractionQualityError,
+    TextNormalizationError,
+    assess_extraction_quality,
+    normalize_extraction_blocks,
+)
 from app.metadata_suggestions import extract_document_text, suggest_metadata
 from app.models import (
     Category,
     Client,
     Contract,
     ContractExtractionBlock,
+    ContractNormalizedBlock,
+    ContractNormalizedBlockStructureElement,
+    ContractQualityWarning,
     ContractStructureElement,
     ContractStatus,
     ContractVersion,
     ContractVersionExtraction,
+    ContractVersionNormalization,
+    ContractVersionQualityAssessment,
     ContractVersionStructure,
     DocumentProcessingStatus,
     StructureRecognitionStatus,
@@ -46,6 +58,10 @@ from app.schemas import (
     ContractVersionRead,
     ContractStructureElementRead,
     ContractVersionStructureRead,
+    ContractNormalizedBlockRead,
+    ContractVersionNormalizationRead,
+    ContractQualityWarningRead,
+    ContractVersionQualityAssessmentRead,
     TagCreate,
     TagRead,
 )
@@ -552,6 +568,7 @@ def process_contract_version(
             session, version, extraction, str(error), 422, error
         )
 
+    _invalidate_version_quality_results(session, version.id)
     session.execute(
         delete(ContractExtractionBlock).where(
             ContractExtractionBlock.extraction_id == extraction.id
@@ -779,12 +796,301 @@ def get_contract_version_structure(
     return _structure_read(contract_id, version.id, structure)
 
 
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/normalize",
+    response_model=ContractVersionNormalizationRead,
+)
+def normalize_contract_version(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionNormalizationRead:
+    version, extraction = _completed_version_extraction(
+        session,
+        contract_id,
+        version_id,
+        allow_empty_blocks=True,
+        lock_version=True,
+    )
+    source_structure = _available_structure(session, version, extraction)
+    normalization = session.scalar(
+        select(ContractVersionNormalization)
+        .options(
+            selectinload(ContractVersionNormalization.blocks).selectinload(
+                ContractNormalizedBlock.source_structure_elements
+            )
+        )
+        .where(ContractVersionNormalization.contract_version_id == version.id)
+        .with_for_update()
+    )
+    if (
+        normalization is not None
+        and normalization.status is DocumentProcessingStatus.PROCESSING
+    ):
+        raise HTTPException(status_code=409, detail="Text normalization is in progress.")
+    if normalization is None:
+        normalization = ContractVersionNormalization(
+            contract_version_id=version.id,
+            source_extraction_id=extraction.id,
+            status=DocumentProcessingStatus.PROCESSING,
+            ruleset_version=NORMALIZATION_RULESET_VERSION,
+            started_at=datetime.now(UTC),
+        )
+        session.add(normalization)
+    else:
+        if normalization.source_extraction_id != extraction.id:
+            raise HTTPException(
+                status_code=409,
+                detail="The normalization result does not match the completed extraction.",
+            )
+        normalization.status = DocumentProcessingStatus.PROCESSING
+        normalization.started_at = datetime.now(UTC)
+        normalization.error = None
+    session.commit()
+
+    try:
+        normalized_blocks = normalize_extraction_blocks(
+            extraction.blocks,
+            source_structure.elements if source_structure is not None else (),
+        )
+    except TextNormalizationError as error:
+        return _record_normalization_failure(
+            session, normalization, str(error), error
+        )
+
+    for existing_block in list(normalization.blocks):
+        session.delete(existing_block)
+    session.flush()
+    persisted_blocks = [
+        ContractNormalizedBlock(
+            normalization_id=normalization.id,
+            source_extraction_block_id=block.source_extraction_block_id,
+            unit_index=block.unit_index,
+            block_order=block.block_order,
+            block_type=block.block_type,
+            page_number=block.page_number,
+            normalized_text=block.normalized_text,
+            source_structure_elements=[
+                ContractNormalizedBlockStructureElement(
+                    structure_element_id=element_id,
+                    element_order=element_order,
+                )
+                for element_order, element_id in enumerate(
+                    block.source_structure_element_ids
+                )
+            ],
+        )
+        for block in normalized_blocks
+    ]
+    session.add_all(persisted_blocks)
+    normalization.source_structure_id = (
+        source_structure.id if source_structure is not None else None
+    )
+    normalization.ruleset_version = NORMALIZATION_RULESET_VERSION
+    normalization.status = DocumentProcessingStatus.COMPLETED
+    normalization.completed_at = datetime.now(UTC)
+    normalization.error = None
+    session.commit()
+    normalization = session.scalar(
+        select(ContractVersionNormalization)
+        .options(
+            selectinload(ContractVersionNormalization.blocks).selectinload(
+                ContractNormalizedBlock.source_structure_elements
+            )
+        )
+        .execution_options(populate_existing=True)
+        .where(ContractVersionNormalization.id == normalization.id)
+    )
+    if normalization is None:
+        raise HTTPException(
+            status_code=500, detail="The normalized result is unavailable."
+        )
+    return _normalization_read(contract_id, version.id, normalization)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/normalization",
+    response_model=ContractVersionNormalizationRead,
+)
+def get_contract_version_normalization(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionNormalizationRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, allow_empty_blocks=True
+    )
+    normalization = session.scalar(
+        select(ContractVersionNormalization)
+        .options(
+            selectinload(ContractVersionNormalization.blocks).selectinload(
+                ContractNormalizedBlock.source_structure_elements
+            )
+        )
+        .where(ContractVersionNormalization.contract_version_id == version.id)
+    )
+    source_structure = _available_structure(session, version, extraction)
+    if normalization is None or (
+        normalization.status is DocumentProcessingStatus.COMPLETED
+        and _result_is_stale(normalization.completed_at, extraction.extracted_at)
+    ):
+        return ContractVersionNormalizationRead(
+            contract_id=contract_id,
+            version_id=version.id,
+            source_extraction_id=extraction.id,
+            source_structure_id=(
+                source_structure.id if source_structure is not None else None
+            ),
+            status=DocumentProcessingStatus.PENDING,
+            error=None,
+            ruleset_version=NORMALIZATION_RULESET_VERSION,
+            started_at=None,
+            completed_at=None,
+            blocks=[],
+        )
+    return _normalization_read(contract_id, version.id, normalization)
+
+
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/quality",
+    response_model=ContractVersionQualityAssessmentRead,
+)
+def assess_contract_version_quality(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionQualityAssessmentRead:
+    version, extraction = _completed_version_extraction(
+        session,
+        contract_id,
+        version_id,
+        allow_empty_blocks=True,
+        lock_version=True,
+    )
+    source_structure = _available_structure(session, version, extraction)
+    assessment = session.scalar(
+        select(ContractVersionQualityAssessment)
+        .options(selectinload(ContractVersionQualityAssessment.warnings))
+        .where(ContractVersionQualityAssessment.contract_version_id == version.id)
+        .with_for_update()
+    )
+    if (
+        assessment is not None
+        and assessment.status is DocumentProcessingStatus.PROCESSING
+    ):
+        raise HTTPException(
+            status_code=409, detail="Extraction quality assessment is in progress."
+        )
+    if assessment is None:
+        assessment = ContractVersionQualityAssessment(
+            contract_version_id=version.id,
+            source_extraction_id=extraction.id,
+            status=DocumentProcessingStatus.PROCESSING,
+            block_count=0,
+            non_whitespace_char_count=0,
+            started_at=datetime.now(UTC),
+        )
+        session.add(assessment)
+    else:
+        if assessment.source_extraction_id != extraction.id:
+            raise HTTPException(
+                status_code=409,
+                detail="The quality result does not match the completed extraction.",
+            )
+        assessment.status = DocumentProcessingStatus.PROCESSING
+        assessment.started_at = datetime.now(UTC)
+        assessment.error = None
+    session.commit()
+
+    try:
+        result = assess_extraction_quality(
+            extraction.blocks,
+            source_structure.elements if source_structure is not None else (),
+        )
+    except ExtractionQualityError as error:
+        return _record_quality_failure(session, assessment, str(error), error)
+
+    for existing_warning in list(assessment.warnings):
+        session.delete(existing_warning)
+    session.flush()
+    assessment.source_structure_id = (
+        source_structure.id if source_structure is not None else None
+    )
+    assessment.quality_level = result.quality_level
+    assessment.block_count = result.block_count
+    assessment.non_whitespace_char_count = result.non_whitespace_char_count
+    assessment.assessed_at = datetime.now(UTC)
+    assessment.status = DocumentProcessingStatus.COMPLETED
+    assessment.error = None
+    assessment.warnings = [
+        ContractQualityWarning(
+            warning_index=warning_index,
+            code=warning.code,
+            severity=warning.severity,
+            explanation=warning.explanation,
+            source_extraction_block_id=warning.source_extraction_block_id,
+            page_number=warning.page_number,
+        )
+        for warning_index, warning in enumerate(result.warnings)
+    ]
+    session.commit()
+    assessment = session.scalar(
+        select(ContractVersionQualityAssessment)
+        .options(selectinload(ContractVersionQualityAssessment.warnings))
+        .execution_options(populate_existing=True)
+        .where(ContractVersionQualityAssessment.id == assessment.id)
+    )
+    if assessment is None:
+        raise HTTPException(
+            status_code=500, detail="The extraction quality result is unavailable."
+        )
+    return _quality_assessment_read(contract_id, version.id, assessment)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/quality",
+    response_model=ContractVersionQualityAssessmentRead,
+)
+def get_contract_version_quality(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionQualityAssessmentRead:
+    version, extraction = _completed_version_extraction(
+        session, contract_id, version_id, allow_empty_blocks=True
+    )
+    assessment = session.scalar(
+        select(ContractVersionQualityAssessment)
+        .options(selectinload(ContractVersionQualityAssessment.warnings))
+        .where(ContractVersionQualityAssessment.contract_version_id == version.id)
+    )
+    source_structure = _available_structure(session, version, extraction)
+    if assessment is None or (
+        assessment.status is DocumentProcessingStatus.COMPLETED
+        and _result_is_stale(assessment.assessed_at, extraction.extracted_at)
+    ):
+        return ContractVersionQualityAssessmentRead(
+            contract_id=contract_id,
+            version_id=version.id,
+            source_extraction_id=extraction.id,
+            source_structure_id=(
+                source_structure.id if source_structure is not None else None
+            ),
+            status=DocumentProcessingStatus.PENDING,
+            quality_level=None,
+            error=None,
+            block_count=None,
+            non_whitespace_char_count=None,
+            started_at=None,
+            assessed_at=None,
+            scope_note=(
+                "Extraction quality signals do not assess legal completeness, "
+                "accuracy, or correctness."
+            ),
+            warnings=[],
+        )
+    return _quality_assessment_read(contract_id, version.id, assessment)
+
+
 def _completed_version_extraction(
     session: Session,
     contract_id: int,
     version_id: int,
     *,
     lock_version: bool = False,
+    allow_empty_blocks: bool = False,
 ) -> tuple[ContractVersion, ContractVersionExtraction]:
     if session.get(Contract, contract_id) is None:
         raise HTTPException(status_code=404, detail="Contract not found.")
@@ -814,12 +1120,153 @@ def _completed_version_extraction(
     if (
         extraction is None
         or extraction.extracted_at is None
-        or not extraction.blocks
+        or (not allow_empty_blocks and not extraction.blocks)
     ):
         raise HTTPException(
             status_code=409, detail="The completed extraction result is unavailable."
         )
     return version, extraction
+
+
+def _available_structure(
+    session: Session,
+    version: ContractVersion,
+    extraction: ContractVersionExtraction,
+) -> ContractVersionStructure | None:
+    structure = session.scalar(
+        select(ContractVersionStructure)
+        .options(selectinload(ContractVersionStructure.elements))
+        .where(
+            ContractVersionStructure.contract_version_id == version.id,
+            ContractVersionStructure.source_extraction_id == extraction.id,
+            ContractVersionStructure.status == StructureRecognitionStatus.COMPLETED,
+        )
+    )
+    return structure if structure is not None and structure.elements else None
+
+
+def _invalidate_version_quality_results(session: Session, version_id: int) -> None:
+    normalization = session.scalar(
+        select(ContractVersionNormalization)
+        .options(
+            selectinload(ContractVersionNormalization.blocks).selectinload(
+                ContractNormalizedBlock.source_structure_elements
+            )
+        )
+        .where(ContractVersionNormalization.contract_version_id == version_id)
+    )
+    if normalization is not None:
+        session.delete(normalization)
+
+    assessment = session.scalar(
+        select(ContractVersionQualityAssessment)
+        .options(selectinload(ContractVersionQualityAssessment.warnings))
+        .where(ContractVersionQualityAssessment.contract_version_id == version_id)
+    )
+    if assessment is not None:
+        session.delete(assessment)
+
+
+def _result_is_stale(
+    result_at: datetime | None, extracted_at: datetime | None
+) -> bool:
+    if result_at is None or extracted_at is None:
+        return True
+    comparable_result = (
+        result_at.replace(tzinfo=UTC) if result_at.tzinfo is None else result_at
+    )
+    comparable_extraction = (
+        extracted_at.replace(tzinfo=UTC)
+        if extracted_at.tzinfo is None
+        else extracted_at
+    )
+    return comparable_result < comparable_extraction
+
+
+def _normalization_read(
+    contract_id: int,
+    version_id: int,
+    normalization: ContractVersionNormalization,
+) -> ContractVersionNormalizationRead:
+    return ContractVersionNormalizationRead(
+        contract_id=contract_id,
+        version_id=version_id,
+        source_extraction_id=normalization.source_extraction_id,
+        source_structure_id=normalization.source_structure_id,
+        status=normalization.status,
+        error=normalization.error,
+        ruleset_version=normalization.ruleset_version,
+        started_at=normalization.started_at,
+        completed_at=normalization.completed_at,
+        blocks=[
+            ContractNormalizedBlockRead(
+                id=block.id,
+                source_extraction_block_id=block.source_extraction_block_id,
+                unit_index=block.unit_index,
+                block_order=block.block_order,
+                block_type=block.block_type,
+                page_number=block.page_number,
+                normalized_text=block.normalized_text,
+                source_structure_element_ids=[
+                    link.structure_element_id
+                    for link in block.source_structure_elements
+                ],
+            )
+            for block in normalization.blocks
+        ],
+    )
+
+
+def _quality_assessment_read(
+    contract_id: int,
+    version_id: int,
+    assessment: ContractVersionQualityAssessment,
+) -> ContractVersionQualityAssessmentRead:
+    return ContractVersionQualityAssessmentRead(
+        contract_id=contract_id,
+        version_id=version_id,
+        source_extraction_id=assessment.source_extraction_id,
+        source_structure_id=assessment.source_structure_id,
+        status=assessment.status,
+        quality_level=assessment.quality_level,
+        error=assessment.error,
+        block_count=assessment.block_count,
+        non_whitespace_char_count=assessment.non_whitespace_char_count,
+        started_at=assessment.started_at,
+        assessed_at=assessment.assessed_at,
+        scope_note=(
+            "Extraction quality signals do not assess legal completeness, "
+            "accuracy, or correctness."
+        ),
+        warnings=[
+            ContractQualityWarningRead.model_validate(warning)
+            for warning in assessment.warnings
+        ],
+    )
+
+
+def _record_normalization_failure(
+    session: Session,
+    normalization: ContractVersionNormalization,
+    reason: str,
+    error: Exception,
+) -> NoReturn:
+    normalization.status = DocumentProcessingStatus.FAILED
+    normalization.error = reason
+    session.commit()
+    raise HTTPException(status_code=422, detail=reason) from error
+
+
+def _record_quality_failure(
+    session: Session,
+    assessment: ContractVersionQualityAssessment,
+    reason: str,
+    error: Exception,
+) -> NoReturn:
+    assessment.status = DocumentProcessingStatus.FAILED
+    assessment.error = reason
+    session.commit()
+    raise HTTPException(status_code=422, detail=reason) from error
 
 
 def _structure_read(
