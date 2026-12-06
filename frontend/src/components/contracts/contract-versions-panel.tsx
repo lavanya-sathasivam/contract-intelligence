@@ -12,6 +12,7 @@ import {
   downloadContractVersion,
   downloadOriginalContract,
   getContractVersions,
+  processContractVersion,
   uploadContractVersion,
 } from "@/lib/api/contracts";
 import type { ContractVersionRead } from "@/lib/api/types";
@@ -104,6 +105,11 @@ export function ContractVersionsPanel({
   );
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
+  const [processingVersionId, setProcessingVersionId] = useState<number | null>(
+    null,
+  );
+  const [processingError, setProcessingError] = useState<string | null>(null);
+  const [processingSuccess, setProcessingSuccess] = useState<string | null>(null);
   const uploadInProgressRef = useRef(false);
   const downloadInProgressRef = useRef(false);
 
@@ -223,6 +229,27 @@ export function ContractVersionsPanel({
     } finally {
       downloadInProgressRef.current = false;
       setDownloadingTarget(null);
+    }
+  }
+
+  async function processVersion(version: ContractVersionRead) {
+    if (processingVersionId !== null) return;
+    setProcessingVersionId(version.id);
+    setProcessingError(null);
+    setProcessingSuccess(null);
+    try {
+      await processContractVersion(contractId, version.id);
+      setProcessingSuccess(
+        `Text extracted and saved for version ${version.version_number}.`,
+      );
+      await refreshVersions();
+    } catch (error: unknown) {
+      setProcessingError(
+        `Text extraction failed for version ${version.version_number}: ${messageFrom(error)}`,
+      );
+      await refreshVersions();
+    } finally {
+      setProcessingVersionId(null);
     }
   }
 
@@ -364,6 +391,9 @@ export function ContractVersionsPanel({
                   downloading={downloadingTarget === "current"}
                   downloadDisabled={downloadingTarget !== null}
                   onDownload={() => void downloadVersion(currentVersion, true)}
+                  processing={processingVersionId === currentVersion.id}
+                  processingDisabled={processingVersionId !== null}
+                  onProcess={() => void processVersion(currentVersion)}
                 />
               )}
               {previousVersions.map((version) => (
@@ -374,6 +404,9 @@ export function ContractVersionsPanel({
                   downloading={downloadingTarget === String(version.id)}
                   downloadDisabled={downloadingTarget !== null}
                   onDownload={() => void downloadVersion(version, false)}
+                  processing={processingVersionId === version.id}
+                  processingDisabled={processingVersionId !== null}
+                  onProcess={() => void processVersion(version)}
                 />
               ))}
             </div>
@@ -389,6 +422,16 @@ export function ContractVersionsPanel({
               {downloadSuccess}
             </p>
           )}
+          {processingError && (
+            <p role="alert" className="mt-3 text-sm text-rose-700">
+              {processingError}
+            </p>
+          )}
+          {processingSuccess && (
+            <p role="status" className="mt-3 text-sm text-emerald-800">
+              {processingSuccess}
+            </p>
+          )}
         </div>
       </div>
     </section>
@@ -401,12 +444,18 @@ function VersionCard({
   downloading,
   downloadDisabled,
   onDownload,
+  processing,
+  processingDisabled,
+  onProcess,
 }: {
   version: ContractVersionRead;
   current: boolean;
   downloading: boolean;
   downloadDisabled: boolean;
   onDownload: () => void;
+  processing: boolean;
+  processingDisabled: boolean;
+  onProcess: () => void;
 }) {
   return (
     <article
@@ -437,24 +486,55 @@ function VersionCard({
               Uploaded {formatUploadedAt(version.uploaded_at)}
             </p>
           )}
+          <p className="mt-1 text-xs text-slate-600">
+            Extraction status:{" "}
+            <span className="font-medium capitalize">
+              {processing ? "processing" : version.processing_status}
+            </span>
+          </p>
+          {version.processing_error && (
+            <p className="mt-1 text-xs text-rose-700">
+              {version.processing_error}
+            </p>
+          )}
           {Number.isFinite(version.file_size) && (
             <p className="mt-1 text-xs text-slate-500">
               {formatFileSize(version.file_size)}
             </p>
           )}
         </div>
-        <button
-          type="button"
-          disabled={downloadDisabled}
-          onClick={onDownload}
-          className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {downloading
-            ? "Downloading…"
-            : current
-              ? "Download current version"
-              : `Download version ${version.version_number}`}
-        </button>
+        <div className="flex shrink-0 flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={downloadDisabled}
+            onClick={onDownload}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {downloading
+              ? "Downloading…"
+              : current
+                ? "Download current version"
+                : `Download version ${version.version_number}`}
+          </button>
+          <button
+            type="button"
+            disabled={
+              processingDisabled ||
+              version.processing_status === "completed" ||
+              version.processing_status === "processing"
+            }
+            onClick={onProcess}
+            className="rounded-lg bg-slate-100 px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {processing
+              ? "Extracting…"
+              : version.processing_status === "failed"
+                ? "Retry extraction"
+                : version.processing_status === "completed"
+                  ? "Extracted"
+                  : "Extract text"}
+          </button>
+        </div>
       </div>
     </article>
   );

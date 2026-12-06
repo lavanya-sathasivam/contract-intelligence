@@ -30,6 +30,10 @@ const docxVersion = {
   content_type: docxContentType,
   file_size: docxBytes.length,
   sha256: "a".repeat(64),
+  processing_status: "pending" as const,
+  processing_started_at: null,
+  processing_completed_at: null,
+  processing_error: null,
   uploaded_at: timestamp,
 };
 

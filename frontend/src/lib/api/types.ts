@@ -51,7 +51,33 @@ export interface ContractVersionRead {
   content_type: string;
   file_size: number;
   sha256: string;
+  processing_status: DocumentProcessingStatus;
+  processing_started_at: string | null;
+  processing_completed_at: string | null;
+  processing_error: string | null;
   uploaded_at: string;
+}
+
+export type DocumentProcessingStatus =
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed";
+
+export interface ExtractedTextBlockRead {
+  block_index: number;
+  block_type: "page" | "paragraph" | "table";
+  page_number: number | null;
+  text: string;
+}
+
+export interface ContractVersionExtractionRead {
+  contract_id: number;
+  version_id: number;
+  status: DocumentProcessingStatus;
+  extracted_at: string;
+  error: string | null;
+  blocks: ExtractedTextBlockRead[];
 }
 
 export type SuggestionStatus = "suggested" | "unavailable" | "ambiguous";

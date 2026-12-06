@@ -38,6 +38,10 @@ class DocumentStorageError(RuntimeError):
     pass
 
 
+class StoredDocumentNotFoundError(DocumentStorageError):
+    pass
+
+
 @dataclass(frozen=True)
 class StoredDocument:
     storage_key: str
@@ -130,8 +134,13 @@ class LocalDocumentStorage:
     def _validate_pdf(path: Path) -> None:
         try:
             reader = PdfReader(path, strict=False)
-            if not reader.is_encrypted:
-                _ = len(reader.pages)
+            if reader.is_encrypted:
+                raise InvalidUploadError(
+                    "Password-protected PDF documents are not supported."
+                )
+            _ = len(reader.pages)
+        except InvalidUploadError:
+            raise
         except (PdfReadError, PdfStreamError, EOFError, OSError, ValueError) as error:
             raise InvalidUploadError("The file contents are not a valid PDF.") from error
 
@@ -181,6 +190,8 @@ class LocalDocumentStorage:
     def existing_file(self, storage_key: str) -> Path | None:
         try:
             root = self.root.resolve()
+            if root.exists() and not root.is_dir():
+                raise DocumentStorageError("The document storage root is inaccessible.")
             path = self._path_for_key(storage_key).resolve(strict=True)
             if not path.is_relative_to(root):
                 raise DocumentStorageError("The document storage key resolves outside the storage root.")
@@ -190,6 +201,37 @@ class LocalDocumentStorage:
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as error:
+            raise DocumentStorageError("The stored document could not be accessed.") from error
+
+    def validate_existing_document(
+        self, storage_key: str, original_filename: str, content_type: str
+    ) -> Path:
+        _, extension = self.validate_filename(original_filename)
+        if content_type != CONTENT_TYPES[extension]:
+            raise InvalidUploadError("The stored document format is not supported.")
+
+        try:
+            path = self.existing_file(storage_key)
+            if path is None:
+                raise StoredDocumentNotFoundError("The stored document is missing.")
+            if path.stat().st_size == 0:
+                raise InvalidUploadError("Empty files cannot be processed.")
+            if extension == ".pdf":
+                with path.open("rb") as source:
+                    if not source.read(8).startswith(b"%PDF-"):
+                        raise InvalidUploadError("The file contents are not a valid PDF.")
+                self._validate_pdf(path)
+            else:
+                try:
+                    self._validate_docx(path)
+                except (RuntimeError, NotImplementedError) as error:
+                    raise InvalidUploadError(
+                        "The DOCX document could not be read."
+                    ) from error
+            return path
+        except (InvalidUploadError, DocumentStorageError):
+            raise
+        except OSError as error:
             raise DocumentStorageError("The stored document could not be accessed.") from error
 
     def _path_for_key(self, storage_key: str) -> Path:

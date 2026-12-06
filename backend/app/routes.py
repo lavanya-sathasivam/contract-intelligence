@@ -1,18 +1,29 @@
 import logging
 from collections.abc import Sequence
-from datetime import date
-from typing import Annotated
+from datetime import UTC, date, datetime
+from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.session import get_db
 from app.dependencies import get_storage
+from app.document_extraction import DocumentExtractionError, extract_document
 from app.metadata_suggestions import extract_document_text, suggest_metadata
-from app.models import Category, Client, Contract, ContractStatus, ContractVersion, Tag
+from app.models import (
+    Category,
+    Client,
+    Contract,
+    ContractExtractionBlock,
+    ContractStatus,
+    ContractVersion,
+    ContractVersionExtraction,
+    DocumentProcessingStatus,
+    Tag,
+)
 from app.schemas import (
     ClientCreate,
     ClientRead,
@@ -24,11 +35,18 @@ from app.schemas import (
     MetadataSuggestionsRead,
     ContractTagUpdate,
     ContractUpdate,
+    ContractVersionExtractionRead,
     ContractVersionRead,
     TagCreate,
     TagRead,
 )
-from app.storage import DocumentStorageError, InvalidUploadError, LocalDocumentStorage, StoredDocument
+from app.storage import (
+    DocumentStorageError,
+    InvalidUploadError,
+    LocalDocumentStorage,
+    StoredDocument,
+    StoredDocumentNotFoundError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -433,6 +451,190 @@ def download_contract_version(
     if version is None:
         raise HTTPException(status_code=404, detail="Contract version not found.")
     return _download_version(storage, version)
+
+
+@router.post(
+    "/contracts/{contract_id}/versions/{version_id}/process",
+    response_model=ContractVersionRead,
+)
+def process_contract_version(
+    contract_id: int, version_id: int, session: Database, storage: Storage
+) -> ContractVersionRead:
+    if session.get(Contract, contract_id) is None:
+        raise HTTPException(status_code=404, detail="Contract not found.")
+    version = session.scalar(
+        select(ContractVersion)
+        .where(
+            ContractVersion.id == version_id,
+            ContractVersion.contract_id == contract_id,
+        )
+        .with_for_update()
+    )
+    if version is None:
+        raise HTTPException(status_code=404, detail="Contract version not found.")
+    extraction = session.scalar(
+        select(ContractVersionExtraction).where(
+            ContractVersionExtraction.contract_version_id == version.id
+        )
+    )
+    if version.processing_status is DocumentProcessingStatus.COMPLETED:
+        if extraction is None or extraction.extracted_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The completed extraction result is unavailable.",
+            )
+        has_blocks = session.scalar(
+            select(ContractExtractionBlock.id)
+            .where(ContractExtractionBlock.extraction_id == extraction.id)
+            .limit(1)
+        )
+        if has_blocks is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The completed extraction result is unavailable.",
+            )
+        return ContractVersionRead.model_validate(version)
+    if version.processing_status not in {
+        DocumentProcessingStatus.PENDING,
+        DocumentProcessingStatus.FAILED,
+    }:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Processing cannot start from '{version.processing_status}' status.",
+        )
+    if extraction is None:
+        extraction = ContractVersionExtraction(contract_version_id=version.id)
+        session.add(extraction)
+        session.flush()
+
+    version.processing_status = DocumentProcessingStatus.PROCESSING
+    version.processing_started_at = datetime.now(UTC)
+    version.processing_completed_at = None
+    version.processing_error = None
+    extraction.error = None
+    session.commit()
+
+    try:
+        document_path = storage.validate_existing_document(
+            version.storage_key, version.original_filename, version.content_type
+        )
+    except StoredDocumentNotFoundError as error:
+        return _record_processing_failure(
+            session, version, extraction, "The stored document is missing.", 404, error
+        )
+    except InvalidUploadError as error:
+        return _record_processing_failure(
+            session, version, extraction, str(error), 422, error
+        )
+    except DocumentStorageError as error:
+        logger.exception("Document processing could not access stored content.")
+        return _record_processing_failure(
+            session,
+            version,
+            extraction,
+            "The stored document could not be accessed.",
+            503,
+            error,
+        )
+    try:
+        blocks = extract_document(document_path, version.content_type)
+    except DocumentExtractionError as error:
+        return _record_processing_failure(
+            session, version, extraction, str(error), 422, error
+        )
+
+    session.execute(
+        delete(ContractExtractionBlock).where(
+            ContractExtractionBlock.extraction_id == extraction.id
+        )
+    )
+    session.add_all(
+        [
+            ContractExtractionBlock(
+                extraction_id=extraction.id,
+                block_index=block.block_index,
+                block_type=block.block_type,
+                page_number=block.page_number,
+                text=block.text,
+            )
+            for block in blocks
+        ]
+    )
+    extracted_at = datetime.now(UTC)
+    extraction.extracted_at = extracted_at
+    extraction.error = None
+    version.processing_status = DocumentProcessingStatus.COMPLETED
+    version.processing_completed_at = extracted_at
+    version.processing_error = None
+    session.commit()
+    session.refresh(version)
+    return ContractVersionRead.model_validate(version)
+
+
+@router.get(
+    "/contracts/{contract_id}/versions/{version_id}/extraction",
+    response_model=ContractVersionExtractionRead,
+)
+def get_contract_version_extraction(
+    contract_id: int, version_id: int, session: Database
+) -> ContractVersionExtractionRead:
+    if session.get(Contract, contract_id) is None:
+        raise HTTPException(status_code=404, detail="Contract not found.")
+    version = session.scalar(
+        select(ContractVersion).where(
+            ContractVersion.id == version_id,
+            ContractVersion.contract_id == contract_id,
+        )
+    )
+    if version is None:
+        raise HTTPException(status_code=404, detail="Contract version not found.")
+    if version.processing_status is DocumentProcessingStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Document extraction has not started.")
+    if version.processing_status is DocumentProcessingStatus.PROCESSING:
+        raise HTTPException(status_code=409, detail="Document extraction is in progress.")
+    if version.processing_status is DocumentProcessingStatus.FAILED:
+        raise HTTPException(
+            status_code=422,
+            detail=version.processing_error or "Document extraction failed.",
+        )
+
+    extraction = session.scalar(
+        select(ContractVersionExtraction)
+        .options(selectinload(ContractVersionExtraction.blocks))
+        .where(ContractVersionExtraction.contract_version_id == version.id)
+    )
+    if (
+        extraction is None
+        or extraction.extracted_at is None
+        or not extraction.blocks
+    ):
+        raise HTTPException(
+            status_code=409, detail="The completed extraction result is unavailable."
+        )
+    return ContractVersionExtractionRead(
+        contract_id=contract_id,
+        version_id=version.id,
+        status=version.processing_status,
+        extracted_at=extraction.extracted_at,
+        error=extraction.error,
+        blocks=extraction.blocks,
+    )
+
+
+def _record_processing_failure(
+    session: Session,
+    version: ContractVersion,
+    extraction: ContractVersionExtraction,
+    reason: str,
+    response_status: int,
+    error: Exception,
+) -> NoReturn:
+    version.processing_status = DocumentProcessingStatus.FAILED
+    version.processing_completed_at = datetime.now(UTC)
+    version.processing_error = reason
+    extraction.error = reason
+    session.commit()
+    raise HTTPException(status_code=response_status, detail=reason) from error
 
 
 @router.post(

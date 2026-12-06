@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import type { ContractVersionRead } from "../src/lib/api/types";
 
 const contractId = 71;
 const uploadedAt = "2026-12-05T12:00:00Z";
@@ -23,7 +24,7 @@ function version(
   versionNumber: number,
   filename: string,
   contentType = "application/pdf",
-) {
+): ContractVersionRead {
   return {
     id,
     version_number: versionNumber,
@@ -31,6 +32,10 @@ function version(
     content_type: contentType,
     file_size: 128,
     sha256: `${versionNumber}`.repeat(64),
+    processing_status: "pending" as const,
+    processing_started_at: null,
+    processing_completed_at: null,
+    processing_error: null,
     uploaded_at: uploadedAt,
   };
 }
@@ -291,6 +296,84 @@ test("reports version history failures, retries, and handles empty history", asy
     .map(({ status }) => status);
   expect(historyStatuses).toContain(503);
   expect(historyStatuses.at(-1)).toBe(200);
+});
+
+test("validates and retries a selected historical version independently", async ({
+  page,
+}) => {
+  const historical: ContractVersionRead = {
+    ...version(101, 1, "original.pdf"),
+    processing_status: "failed" as const,
+    processing_error: "The stored document is missing.",
+  };
+  const current = version(102, 2, "current.docx");
+  const versions = [historical, current];
+  let failProcessing = true;
+  const processRequests: string[] = [];
+
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "GET" && path === `/api/contracts/${contractId}`) {
+      await fulfillJson(route, 200, contract);
+    } else if (
+      request.method() === "GET" &&
+      path === `/api/contracts/${contractId}/versions`
+    ) {
+      await fulfillJson(route, 200, versions);
+    } else if (
+      request.method() === "POST" &&
+      path === `/api/contracts/${contractId}/versions/101/process`
+    ) {
+      processRequests.push(path);
+      if (failProcessing) {
+        await fulfillJson(route, 422, {
+          detail: "The stored document is missing.",
+        });
+      } else {
+        historical.processing_status = "completed";
+        historical.processing_error = null;
+        historical.processing_completed_at = uploadedAt;
+        await fulfillJson(route, 200, historical);
+      }
+    } else if (
+      request.method() === "GET" &&
+      ["/api/clients", "/api/categories"].includes(path)
+    ) {
+      await fulfillJson(route, 200, []);
+    } else {
+      await fulfillJson(route, 501, { detail: `Unexpected request: ${path}` });
+    }
+  });
+
+  await page.goto(`/contracts/${contractId}`);
+  const historicalArticle = page.getByRole("article", { name: "Version 1" });
+  const currentArticle = page.getByRole("article", {
+    name: "Version 2, current",
+  });
+  await expect(historicalArticle).toContainText("Extraction status: failed");
+  await expect(currentArticle).toContainText("Extraction status: pending");
+  const retry = historicalArticle.getByRole("button", {
+    name: "Retry extraction",
+  });
+  await retry.click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "Text extraction failed" }),
+  ).toContainText("The stored document is missing.");
+
+  failProcessing = false;
+  await retry.click();
+  await expect(
+    page.getByRole("status").filter({
+      hasText: "Text extracted and saved for version 1.",
+    }),
+  ).toBeVisible();
+  await expect(historicalArticle).toContainText("Extraction status: completed");
+  await expect(currentArticle).toContainText("Extraction status: pending");
+  expect(processRequests).toEqual([
+    `/api/contracts/${contractId}/versions/101/process`,
+    `/api/contracts/${contractId}/versions/101/process`,
+  ]);
 });
 
 test("current and previous downloads surface failures and recover with backend filenames", async ({

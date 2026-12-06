@@ -43,11 +43,15 @@ The API provides:
 - `GET /api/contracts` for text search and filters; `GET /api/contracts/{id}` for details; `PATCH /api/contracts/{id}` for metadata updates.
 - `PUT /api/contracts/{id}/tags` to replace a contract's tags.
 - `POST /api/contracts/{id}/versions` and `GET /api/contracts/{id}/versions` to append and list preserved document versions.
+- `POST /api/contracts/{id}/versions/{version_id}/process` to validate and extract readable content from the exact preserved PDF/DOCX version.
+- `GET /api/contracts/{id}/versions/{version_id}/extraction` to retrieve the ordered extracted blocks for a successfully processed version.
 - `GET /api/contracts/{id}/download` and `GET /api/contracts/{id}/versions/{version_id}/download` to download the original or a specific preserved version.
 - `GET/POST /api/categories`, `PATCH /api/categories/{id}`, and `GET/POST /api/tags`.
 
 Suggestions return a value plus `suggested`, `unavailable`, or `ambiguous` status per field; client suggestions are names only and are never automatically matched to client records. The suggestion endpoint does not persist data. Users submit reviewed values through the existing contract creation/update APIs. PDF text extraction uses `pypdf`; DOCX text comes from document XML. Scanned PDFs without selectable text return unavailable fields.
 
 Uploaded file bytes are stored under the development-only `CONTRACT_STORAGE_PATH` (default `backend/contract-files`); the database stores metadata and a storage key. No delete, purge, authentication, or permission-enforcement endpoints are provided.
+
+Processing status is tracked independently on each contract version (`pending`, `processing`, `completed`, or `failed`). Completion now means extraction succeeded; validation-only completions from the prior milestone are reset to pending by the additive migration. Repeated processing of a completed version returns its existing state, and failed versions may be retried without creating duplicate extraction records. Processing reads the existing stored document without copying or modifying it. PDF extraction is page-wise and does not use OCR; DOCX extraction preserves paragraph/table block order without assigning page numbers.
 
 Run the API test suite with `python -m pytest -q backend/tests`. In PowerShell, run the end-to-end PostgreSQL workflow against the configured local database with `$env:RUN_POSTGRES_INTEGRATION = "1"; python -m pytest -q backend/tests/test_postgres_integration.py; Remove-Item Env:RUN_POSTGRES_INTEGRATION`. This integration test uses a rollback-only database transaction and temporary local document storage.

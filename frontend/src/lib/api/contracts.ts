@@ -3,6 +3,7 @@ import type {
   ContractCreateInput,
   ContractListParams,
   ContractRead,
+  ContractVersionExtractionRead,
   ContractTagUpdateInput,
   ContractUpdateInput,
   ContractVersionRead,
@@ -103,6 +104,50 @@ export async function uploadContractVersion(
   );
   if (typeof result !== "object" || result === null) {
     throw new ApiError("The API returned an invalid contract version.", 201);
+  }
+  return result;
+}
+
+export async function processContractVersion(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionRead> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(versionId) || versionId < 1) {
+    throw new RangeError("versionId must be a positive integer.");
+  }
+
+  const result = await requestJson<ContractVersionRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/process`,
+    { method: "POST", signal },
+  );
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned an invalid processing status.", 200);
+  }
+  return result;
+}
+
+export async function getContractVersionExtraction(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionExtractionRead> {
+  if (!Number.isSafeInteger(contractId) || contractId < 1) {
+    throw new RangeError("contractId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(versionId) || versionId < 1) {
+    throw new RangeError("versionId must be a positive integer.");
+  }
+
+  const result = await requestJson<ContractVersionExtractionRead>(
+    `/api/contracts/${encodeURIComponent(String(contractId))}/versions/${encodeURIComponent(String(versionId))}/extraction`,
+    { signal },
+  );
+  if (typeof result !== "object" || result === null) {
+    throw new ApiError("The API returned invalid extracted content.", 200);
   }
   return result;
 }

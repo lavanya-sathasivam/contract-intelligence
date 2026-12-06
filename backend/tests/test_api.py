@@ -15,7 +15,16 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.main import app
-from app.models import Category, Client, Contract, ContractVersion, Tag
+from app.models import (
+    Category,
+    Client,
+    Contract,
+    ContractExtractionBlock,
+    ContractVersion,
+    ContractVersionExtraction,
+    DocumentProcessingStatus,
+    Tag,
+)
 from app.storage import LocalDocumentStorage
 
 
@@ -52,6 +61,26 @@ def docx_bytes_with_text(lines: list[str]) -> bytes:
     return output.getvalue()
 
 
+def docx_bytes_with_table() -> bytes:
+    document = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main"><w:body>'
+        "<w:p><w:r><w:t>Before table</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Cell B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        "<w:p><w:r><w:t>After table</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    output = BytesIO()
+    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        archive.writestr("word/document.xml", document)
+    return output.getvalue()
+
+
 def malformed_docx_bytes() -> bytes:
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
@@ -78,24 +107,40 @@ PDF_BYTES = blank_pdf_bytes()
 
 
 def pdf_bytes_with_text(lines: list[str]) -> bytes:
-    stream_lines = ["BT", "/F1 12 Tf", "72 720 Td"]
-    for index, line in enumerate(lines):
-        if index:
-            stream_lines.append("0 -18 Td")
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream_lines.append(f"({escaped}) Tj")
-    stream_lines.append("ET")
-    stream = "\n".join(stream_lines).encode("ascii")
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n"
-        + stream
-        + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]
+    return pdf_bytes_with_pages([lines])
+
+
+def pdf_bytes_with_pages(pages: list[list[str]]) -> bytes:
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
+    page_references = []
+    font_id = 3 + 2 * len(pages)
+    for page_index, lines in enumerate(pages):
+        page_id = 3 + 2 * page_index
+        content_id = page_id + 1
+        page_references.append(f"{page_id} 0 R")
+        stream_lines = ["BT", "/F1 12 Tf", "72 720 Td"]
+        for line_index, line in enumerate(lines):
+            if line_index:
+                stream_lines.append("0 -18 Td")
+            escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream_lines.append(f"({escaped}) Tj")
+        stream_lines.append("ET")
+        stream = "\n".join(stream_lines).encode("ascii")
+        objects.extend(
+            [
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << /Font << /F1 {font_id} 0 R >> >> "
+                f"/Contents {content_id} 0 R >>".encode("ascii"),
+                b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n"
+                + stream
+                + b"\nendstream",
+            ]
+        )
+    objects[1] = (
+        f"<< /Type /Pages /Kids [{' '.join(page_references)}] "
+        f"/Count {len(pages)} >>".encode("ascii")
+    )
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     document = bytearray(b"%PDF-1.4\n")
     offsets = []
     for index, content in enumerate(objects, start=1):
@@ -150,6 +195,14 @@ def upload_contract(
         data=form,
         files={"file": (filename, contents, "application/octet-stream")},
     )
+
+
+def stored_path_for(factory, storage_root: Path, version_id: int) -> Path:
+    with factory() as session:
+        version = session.get(ContractVersion, version_id)
+        assert version is not None
+        storage_key = version.storage_key
+    return storage_root.joinpath(*storage_key.split("/"))
 
 
 def test_create_pdf_and_docx_contracts(api):
@@ -616,3 +669,432 @@ def test_rejects_inverted_date_ranges(api):
         params={"effective_date_from": date(2027, 1, 1), "effective_date_to": date(2026, 1, 1)},
     )
     assert response.status_code == 422
+
+
+def test_processes_requested_historical_version_without_changing_contract_or_file(api):
+    client, factory, storage_root = api
+    pdf_contents = pdf_bytes_with_pages([["first page text"], ["second page text"]])
+    created = upload_contract(client, contents=pdf_contents).json()
+    contract_id = created["id"]
+    first = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    original_path = next((storage_root / "contracts" / str(contract_id)).glob("*.pdf"))
+    original_contents = original_path.read_bytes()
+    assert (
+        client.get(
+            f"/api/contracts/{contract_id}/versions/{first['id']}/extraction"
+        ).status_code
+        == 409
+    )
+    second_response = client.post(
+        f"/api/contracts/{contract_id}/versions",
+        files={
+            "file": (
+                "amended.docx",
+                docx_bytes_with_text(["Amended agreement"]),
+                "application/octet-stream",
+            )
+        },
+    )
+    second = second_response.json()
+
+    assert (
+        client.get(
+            f"/api/contracts/{contract_id + 999}/versions/{first['id']}/extraction"
+        ).status_code
+        == 404
+    )
+    response = client.post(
+        f"/api/contracts/{contract_id}/versions/{first['id']}/process"
+    )
+
+    assert response.status_code == 200
+    processed = response.json()
+    assert processed["id"] == first["id"]
+    assert processed["processing_status"] == "completed"
+    assert processed["processing_started_at"] is not None
+    assert processed["processing_completed_at"] is not None
+    assert processed["processing_error"] is None
+    extraction_response = client.get(
+        f"/api/contracts/{contract_id}/versions/{first['id']}/extraction"
+    )
+    assert extraction_response.status_code == 200
+    extraction = extraction_response.json()
+    assert extraction["contract_id"] == contract_id
+    assert extraction["version_id"] == first["id"]
+    assert extraction["status"] == "completed"
+    assert [block["page_number"] for block in extraction["blocks"]] == [1, 2]
+    assert [block["text"].strip() for block in extraction["blocks"]] == [
+        "first page text",
+        "second page text",
+    ]
+    versions = client.get(f"/api/contracts/{contract_id}/versions").json()
+    assert [item["processing_status"] for item in versions] == ["completed", "pending"]
+    docx_processed = client.post(
+        f"/api/contracts/{contract_id}/versions/{second['id']}/process"
+    )
+    assert docx_processed.status_code == 200
+    assert docx_processed.json()["processing_status"] == "completed"
+    second_extraction = client.get(
+        f"/api/contracts/{contract_id}/versions/{second['id']}/extraction"
+    )
+    assert second_extraction.status_code == 200
+    assert second_extraction.json()["blocks"][0]["text"] == "Amended agreement"
+    assert original_path.read_bytes() == original_contents == pdf_contents
+    assert len(list((storage_root / "contracts" / str(contract_id)).iterdir())) == 2
+    after = client.get(f"/api/contracts/{contract_id}").json()
+    assert after["title"] == created["title"]
+    assert after["status"] == created["status"]
+    assert after["version_count"] == 2
+
+    assert (
+        client.post(
+            f"/api/contracts/{contract_id}/versions/{first['id']}/process"
+        ).status_code
+        == 200
+    )
+    with factory() as session:
+        extraction_id = session.scalar(
+            select(ContractVersionExtraction.id).where(
+                ContractVersionExtraction.contract_version_id == first["id"]
+            )
+        )
+        assert extraction_id is not None
+        assert session.scalar(
+            select(func.count()).select_from(ContractExtractionBlock).where(
+                ContractExtractionBlock.extraction_id == extraction_id
+            )
+        ) == 2
+    another_contract_id = upload_contract(client).json()["id"]
+    assert (
+        client.post(
+            f"/api/contracts/{another_contract_id}/versions/{second['id']}/process"
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/contracts/{another_contract_id}/versions/{first['id']}/extraction"
+        ).status_code
+        == 404
+    )
+    assert client.post("/api/contracts/9999/versions/1/process").status_code == 404
+
+
+def test_docx_extraction_preserves_paragraph_table_order_and_has_no_page_numbers(api):
+    client, _, _ = api
+    created = upload_contract(
+        client, filename="structured.docx", contents=docx_bytes_with_table()
+    ).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+
+    processed = client.post(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/process"
+    )
+
+    assert processed.status_code == 200
+    extraction = client.get(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/extraction"
+    ).json()
+    assert [block["block_type"] for block in extraction["blocks"]] == [
+        "paragraph",
+        "table",
+        "paragraph",
+    ]
+    assert [block["text"] for block in extraction["blocks"]] == [
+        "Before table",
+        "Cell A\tCell B",
+        "After table",
+    ]
+    assert [block["block_index"] for block in extraction["blocks"]] == [0, 1, 2]
+    assert all(block["page_number"] is None for block in extraction["blocks"])
+
+
+def test_empty_docx_fails_without_creating_content_blocks(api):
+    client, factory, _ = api
+    created = upload_contract(
+        client, filename="empty.docx", contents=docx_bytes()
+    ).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+
+    response = client.post(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/process"
+    )
+
+    assert response.status_code == 422
+    assert "No readable text" in response.json()["detail"]
+    with factory() as session:
+        extraction = session.scalar(
+            select(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        )
+        assert extraction is not None
+        assert session.scalar(
+            select(func.count()).select_from(ContractExtractionBlock).where(
+                ContractExtractionBlock.extraction_id == extraction.id
+            )
+        ) == 0
+
+
+def test_extraction_api_reports_processing_state(api):
+    client, factory, _ = api
+    created = upload_contract(client).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.PROCESSING
+        session.commit()
+
+    response = client.get(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/extraction"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Document extraction is in progress."
+
+
+def test_no_selectable_pdf_text_fails_clearly_without_ocr(api):
+    client, _, _ = api
+    created = upload_contract(client, contents=blank_pdf_bytes()).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{created['id']}/versions/{version['id']}"
+
+    response = client.post(f"{endpoint}/process")
+
+    assert response.status_code == 422
+    assert "OCR" in response.json()["detail"]
+    result = client.get(f"{endpoint}/extraction")
+    assert result.status_code == 422
+    assert "OCR" in result.json()["detail"]
+    latest = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+    assert latest["processing_status"] == "failed"
+
+
+def test_failed_retry_keeps_old_blocks_and_replaces_them_only_on_success(api):
+    client, factory, storage_root = api
+    initial_contents = pdf_bytes_with_text(["Previously extracted text"])
+    created = upload_contract(client, contents=initial_contents).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+    endpoint = f"/api/contracts/{created['id']}/versions/{version['id']}/process"
+    assert client.post(endpoint).status_code == 200
+    stored_path = stored_path_for(factory, storage_root, version["id"])
+
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.processing_status = DocumentProcessingStatus.FAILED
+        row.processing_error = "Previous attempt failed."
+        extraction = session.scalar(
+            select(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        )
+        assert extraction is not None
+        extraction.error = "Previous attempt failed."
+        session.commit()
+
+    stored_path.write_bytes(b"corrupt")
+    failed_retry = client.post(endpoint)
+    assert failed_retry.status_code == 422
+    with factory() as session:
+        existing_text = session.scalar(
+            select(ContractExtractionBlock.text).join(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        )
+        assert existing_text == "Previously extracted text"
+
+    replacement = pdf_bytes_with_text(["Replacement extracted text"])
+    stored_path.write_bytes(replacement)
+    successful_retry = client.post(endpoint)
+    assert successful_retry.status_code == 200
+    extraction = client.get(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/extraction"
+    ).json()
+    assert [block["text"].strip() for block in extraction["blocks"]] == [
+        "Replacement extracted text"
+    ]
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersionExtraction).where(
+                ContractVersionExtraction.contract_version_id == version["id"]
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count()).select_from(ContractExtractionBlock).join(
+                ContractVersionExtraction
+            ).where(ContractVersionExtraction.contract_version_id == version["id"])
+        ) == 1
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents"),
+    [
+        ("bad.pdf", b"%PDF-1.4\nnot a valid PDF"),
+        ("bad.docx", b"not a DOCX archive"),
+        ("empty.pdf", b""),
+    ],
+)
+def test_processing_rejects_corrupted_or_empty_stored_documents(
+    api, filename: str, contents: bytes
+):
+    client, factory, storage_root = api
+    contract_id = upload_contract(client).json()["id"]
+    version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    stored_path = stored_path_for(factory, storage_root, version["id"])
+    stored_path.write_bytes(contents)
+    if filename.endswith(".docx"):
+        with factory() as session:
+            row = session.get(ContractVersion, version["id"])
+            assert row is not None
+            row.original_filename = filename
+            row.content_type = (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+            session.commit()
+
+    response = client.post(
+        f"/api/contracts/{contract_id}/versions/{version['id']}/process"
+    )
+
+    assert response.status_code == 422
+    assert "storage" not in response.text.lower()
+    latest = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    assert latest["processing_status"] == "failed"
+    assert latest["processing_error"]
+    assert latest["processing_completed_at"] is not None
+
+
+def test_failed_processing_can_be_retried_without_creating_a_version(api):
+    client, factory, storage_root = api
+    contract_id = upload_contract(client).json()["id"]
+    version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    stored_path = stored_path_for(factory, storage_root, version["id"])
+    stored_path.write_bytes(b"corrupt")
+    endpoint = f"/api/contracts/{contract_id}/versions/{version['id']}/process"
+
+    failed = client.post(endpoint)
+    assert failed.status_code == 422
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        failed_started_at = row.processing_started_at
+        row_path = row.storage_key
+    assert client.get(f"/api/contracts/{contract_id}/versions").json()[0][
+        "processing_status"
+    ] == "failed"
+
+    stored_path.write_bytes(pdf_bytes_with_text(["Retry succeeded"]))
+    retried = client.post(endpoint)
+
+    assert retried.status_code == 200
+    assert retried.json()["processing_status"] == "completed"
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(ContractVersion).where(
+                ContractVersion.contract_id == contract_id
+            )
+        ) == 1
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        assert row.processing_started_at > failed_started_at
+        assert row.storage_key == row_path
+    assert len(list((storage_root / "contracts" / str(contract_id)).iterdir())) == 1
+
+
+def test_password_protected_pdf_is_a_safe_extraction_failure(api):
+    client, factory, storage_root = api
+    created = upload_contract(client).json()
+    version = client.get(f"/api/contracts/{created['id']}/versions").json()[0]
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.encrypt(user_password="test-password")
+    protected = BytesIO()
+    writer.write(protected)
+    stored_path = stored_path_for(factory, storage_root, version["id"])
+    stored_path.write_bytes(protected.getvalue())
+
+    response = client.post(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/process"
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "Password-protected PDF documents are not supported."
+    )
+    assert client.get(
+        f"/api/contracts/{created['id']}/versions/{version['id']}/extraction"
+    ).status_code == 422
+
+
+def test_missing_document_and_unsupported_stored_format_are_recorded_safely(api):
+    client, factory, storage_root = api
+    missing_contract_id = upload_contract(client).json()["id"]
+    missing = client.get(f"/api/contracts/{missing_contract_id}/versions").json()[0]
+    missing_path = stored_path_for(factory, storage_root, missing["id"])
+    missing_path.unlink()
+    missing_response = client.post(
+        f"/api/contracts/{missing_contract_id}/versions/{missing['id']}/process"
+    )
+    assert missing_response.status_code == 404
+    assert str(storage_root) not in missing_response.text
+    assert client.get(f"/api/contracts/{missing_contract_id}/versions").json()[0][
+        "processing_status"
+    ] == "failed"
+
+    unsupported_contract_id = upload_contract(client).json()["id"]
+    unsupported = client.get(
+        f"/api/contracts/{unsupported_contract_id}/versions"
+    ).json()[0]
+    with factory() as session:
+        row = session.get(ContractVersion, unsupported["id"])
+        assert row is not None
+        row.content_type = "text/plain"
+        session.commit()
+    response = client.post(
+        f"/api/contracts/{unsupported_contract_id}/versions/{unsupported['id']}/process"
+    )
+    assert response.status_code == 422
+    assert client.get(f"/api/contracts/{unsupported_contract_id}/versions").json()[0][
+        "processing_status"
+    ] == "failed"
+
+
+def test_processing_handles_invalid_storage_reference_without_exposing_paths(api):
+    client, factory, storage_root = api
+    contract_id = upload_contract(client).json()["id"]
+    version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    with factory() as session:
+        row = session.get(ContractVersion, version["id"])
+        assert row is not None
+        row.storage_key = "../outside.pdf"
+        session.commit()
+
+    response = client.post(
+        f"/api/contracts/{contract_id}/versions/{version['id']}/process"
+    )
+
+    assert response.status_code == 503
+    assert str(storage_root) not in response.text
+    assert client.get(f"/api/contracts/{contract_id}/versions").json()[0][
+        "processing_error"
+    ] == "The stored document could not be accessed."
+
+
+def test_processing_records_storage_access_failure_without_exposing_location(api):
+    client, _, storage_root = api
+    contract_id = upload_contract(client).json()["id"]
+    version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+    storage_root.rename(storage_root.with_name("documents-unavailable"))
+    storage_root.write_text("storage unavailable", encoding="utf-8")
+
+    response = client.post(
+        f"/api/contracts/{contract_id}/versions/{version['id']}/process"
+    )
+
+    assert response.status_code == 503
+    assert str(storage_root) not in response.text
+    assert client.get(f"/api/contracts/{contract_id}/versions").json()[0][
+        "processing_status"
+    ] == "failed"

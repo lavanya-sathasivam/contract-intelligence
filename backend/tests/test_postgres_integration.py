@@ -7,7 +7,6 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
@@ -35,11 +34,32 @@ def create_docx_bytes() -> bytes:
 
 
 def create_pdf_bytes() -> bytes:
-    writer = PdfWriter()
-    writer.add_blank_page(width=72, height=72)
-    buffer = BytesIO()
-    writer.write(buffer)
-    return buffer.getvalue()
+    stream = b"BT /F1 12 Tf 72 720 Td (Postgres integration text) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n"
+        + stream
+        + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    document = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for index, content in enumerate(objects, start=1):
+        offsets.append(len(document))
+        document.extend(f"{index} 0 obj\n".encode("ascii") + content + b"\nendobj\n")
+    xref_offset = len(document)
+    document.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    document.extend(b"0000000000 65535 f \n")
+    for offset in offsets:
+        document.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    document.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(document)
 
 
 PDF_BYTES = create_pdf_bytes()
@@ -137,6 +157,23 @@ def test_postgres_client_contract_version_and_download_workflow(postgres_api):
     versions = client.get(f"/api/contracts/{contract_id}/versions").json()
     assert [version["version_number"] for version in versions] == [1, 2]
     assert versions[0]["id"] == first_version["id"]
+    processed_first = client.post(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/process"
+    )
+    assert processed_first.status_code == 200
+    assert processed_first.json()["processing_status"] == "completed"
+    extracted = client.get(
+        f"/api/contracts/{contract_id}/versions/{first_version['id']}/extraction"
+    )
+    assert extracted.status_code == 200
+    assert extracted.json()["blocks"][0]["text"].strip() == (
+        "Postgres integration text"
+    )
+    versions = client.get(f"/api/contracts/{contract_id}/versions").json()
+    assert [version["processing_status"] for version in versions] == [
+        "completed",
+        "pending",
+    ]
 
     original_again = client.get(f"/api/contracts/{contract_id}/download")
     previous_version = client.get(

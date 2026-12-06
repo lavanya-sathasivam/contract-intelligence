@@ -4,7 +4,11 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from app.models.contract import ContractStatus
+from app.models.contract import (
+    ContractStatus,
+    DocumentProcessingStatus,
+    ExtractionBlockType,
+)
 
 
 NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -95,7 +99,29 @@ class ContractVersionRead(BaseModel):
     content_type: str
     file_size: int
     sha256: str
+    processing_status: DocumentProcessingStatus
+    processing_started_at: datetime | None
+    processing_completed_at: datetime | None
+    processing_error: str | None
     uploaded_at: datetime
+
+
+class ExtractedTextBlockRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    block_index: int
+    block_type: ExtractionBlockType
+    page_number: int | None
+    text: str
+
+
+class ContractVersionExtractionRead(BaseModel):
+    contract_id: int
+    version_id: int
+    status: DocumentProcessingStatus
+    extracted_at: datetime
+    error: str | None
+    blocks: list[ExtractedTextBlockRead]
 
 
 class ContractRead(BaseModel):
