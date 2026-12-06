@@ -7,7 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,6 +16,13 @@ from app.config import Settings
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.main import app
+from app.models import (
+    ClauseAnalysisStatus,
+    ContractVersion,
+    ContractVersionClauseAnalysis,
+    ContractVersionStructure,
+    DocumentProcessingStatus,
+)
 from app.storage import LocalDocumentStorage
 
 
@@ -222,3 +230,104 @@ def test_postgres_client_contract_version_and_download_workflow(postgres_api):
     assert current_version.status_code == 200
     assert current_version.content == second_contents
     assert len(list((storage_root / "contracts" / str(contract_id)).iterdir())) == 2
+
+
+@pytest.mark.postgres_integration
+def test_postgres_clause_provenance_ownership_and_history(postgres_api):
+    client, _storage_root, client_name = postgres_api
+
+    def upload_and_process(title: str):
+        response = client.post(
+            "/api/contracts",
+            data={"title": title, "status": "Draft"},
+            files={"file": ("agreement.pdf", PDF_BYTES, "application/pdf")},
+        )
+        assert response.status_code == 201, response.text
+        contract_id = response.json()["id"]
+        version = client.get(f"/api/contracts/{contract_id}/versions").json()[0]
+        endpoint = f"/api/contracts/{contract_id}/versions/{version['id']}"
+        processed = client.post(f"{endpoint}/process")
+        assert processed.status_code == 200, processed.text
+        return contract_id, version["id"], endpoint
+
+    _other_contract_id, other_version_id, _other_endpoint = upload_and_process(
+        f"{client_name} Foreign"
+    )
+
+    contract_id, version_id, endpoint = upload_and_process(f"{client_name} Owner")
+    first_structure_response = client.post(f"{endpoint}/structure")
+    assert first_structure_response.status_code == 200
+    first_analysis_response = client.post(f"{endpoint}/clauses")
+    assert first_analysis_response.status_code == 200
+    first_analysis_id = first_analysis_response.json()["current_analysis"]["id"]
+    first_extraction_id = first_analysis_response.json()["source_extraction_id"]
+
+    # Create a second extraction and structure for the same version. Historical
+    # analysis rows and their old structure provenance must remain intact.
+    session = next(app.dependency_overrides[get_db]())
+    owner_version = session.get(ContractVersion, version_id)
+    owner_version.processing_status = DocumentProcessingStatus.FAILED
+    owner_version.processing_error = "integration retry"
+    session.commit()
+    assert client.post(f"{endpoint}/process").status_code == 200
+    assert client.get(f"{endpoint}/extraction").status_code == 200
+    second_structure_response = client.post(f"{endpoint}/structure")
+    assert second_structure_response.status_code == 200
+    second_analysis_response = client.post(f"{endpoint}/clauses")
+    assert second_analysis_response.status_code == 200
+    second_analysis = second_analysis_response.json()["current_analysis"]
+    assert second_analysis["source_extraction_id"] != first_extraction_id
+    first_structure_id = session.scalar(
+        select(ContractVersionStructure.id).where(
+            ContractVersionStructure.contract_version_id == version_id,
+            ContractVersionStructure.source_extraction_id == first_extraction_id,
+        )
+    )
+    second_structure_id = session.scalar(
+        select(ContractVersionStructure.id).where(
+            ContractVersionStructure.contract_version_id == version_id,
+            ContractVersionStructure.source_extraction_id
+            == second_analysis["source_extraction_id"],
+        )
+    )
+    assert second_analysis["source_structure_id"] == second_structure_id
+
+    first_analysis = session.get(ContractVersionClauseAnalysis, first_analysis_id)
+    assert first_analysis.status is ClauseAnalysisStatus.SUPERSEDED
+    assert first_analysis.source_structure_id == first_structure_id
+    assert first_analysis.clauses[0].source_spans
+
+    other_version = session.get(ContractVersion, other_version_id)
+    foreign_extraction_id = other_version.current_extraction_id
+    session.execute(
+        update(ContractVersion)
+        .where(ContractVersion.id == version_id)
+        .values(current_extraction_id=foreign_extraction_id)
+    )
+    with pytest.raises(IntegrityError):
+        session.execute(
+            text(
+                "SET CONSTRAINTS "
+                "fk_contract_version_current_extraction_owner IMMEDIATE"
+            )
+        )
+    session.rollback()
+    readback = client.get(f"/api/contracts/{contract_id}/versions/{version_id}/extraction")
+    assert readback.status_code == 200
+    assert readback.json()["blocks"][0]["text"].strip() == "Postgres integration text"
+
+    mismatched_analysis = ContractVersionClauseAnalysis(
+        contract_version_id=version_id,
+        source_extraction_id=second_analysis["source_extraction_id"],
+        source_structure_id=first_structure_id,
+        ruleset_version="negative-provenance-test",
+        status=ClauseAnalysisStatus.PENDING,
+        started_at=first_analysis.started_at,
+    )
+    session.add(mismatched_analysis)
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+    assert client.get(f"/api/contracts/{contract_id}/versions/{version_id}/clauses").json()[
+        "current_analysis"
+    ]["id"] == second_analysis["id"]

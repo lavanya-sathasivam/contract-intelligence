@@ -165,9 +165,17 @@ class ContractVersion(Base):
             "processing_status IN ('pending', 'processing', 'completed', 'failed')",
             name="ck_contract_version_processing_status",
         ),
+        ForeignKeyConstraint(
+            ["current_extraction_id", "id"],
+            ["contract_version_extractions.id", "contract_version_extractions.contract_version_id"],
+            name="fk_contract_version_current_extraction_owner",
+            deferrable=True,
+            initially="DEFERRED",
+            use_alter=True,
+        ),
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(
         ForeignKey("contracts.id", ondelete="RESTRICT"), nullable=False
     )
@@ -364,6 +372,15 @@ class ContractVersionClauseAnalysis(Base):
             name="fk_clause_analysis_structure_version",
         ),
         ForeignKeyConstraint(
+            ["source_structure_id", "contract_version_id", "source_extraction_id"],
+            [
+                "contract_version_structures.id",
+                "contract_version_structures.contract_version_id",
+                "contract_version_structures.source_extraction_id",
+            ],
+            name="fk_clause_analysis_structure_extraction",
+        ),
+        ForeignKeyConstraint(
             ["source_normalization_id", "contract_version_id"],
             ["contract_version_normalizations.id", "contract_version_normalizations.contract_version_id"],
             name="fk_clause_analysis_normalization_version",
@@ -494,6 +511,13 @@ class ContractVersionStructure(Base):
             "source_extraction_id", name="uq_contract_version_structure_extraction"
         ),
         Index("uq_structure_id_version", "id", "contract_version_id", unique=True),
+        Index(
+            "uq_structure_id_version_extraction",
+            "id",
+            "contract_version_id",
+            "source_extraction_id",
+            unique=True,
+        ),
         CheckConstraint(
             "status IN ('processing', 'completed', 'failed')",
             name="ck_contract_structure_status",

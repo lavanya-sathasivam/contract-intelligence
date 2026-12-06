@@ -16,6 +16,16 @@ depends_on = None
 def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        # Alembic creates this column as VARCHAR(32), but the retained revision
+        # identifier is 44 characters. Widen it before Alembic updates the row.
+        op.alter_column(
+            "alembic_version",
+            "version_num",
+            existing_type=sa.String(length=32),
+            type_=sa.String(length=64),
+            existing_nullable=False,
+        )
+    if bind.dialect.name == "postgresql":
         op.drop_constraint(
             "contract_version_extractions_contract_version_id_key",
             "contract_version_extractions",

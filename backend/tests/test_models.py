@@ -20,7 +20,9 @@ from app.models import (
     ContractVersion,
     ContractVersionClauseAnalysis,
     ContractVersionExtraction,
+    ContractVersionStructure,
     ExtractionBlockType,
+    StructureRecognitionStatus,
     Tag,
 )
 
@@ -235,6 +237,72 @@ def test_clause_analysis_rejects_cross_version_extraction():
             session.rollback()
         else:
             raise AssertionError("An analysis must not reference another version's extraction.")
+
+
+def test_current_extraction_rejects_another_versions_extraction():
+    with create_session() as session:
+        first_contract = Contract(title="Pointer Owner", status=ContractStatus.DRAFT)
+        second_contract = Contract(title="Foreign Extraction Owner", status=ContractStatus.DRAFT)
+        first_version = ContractVersion(
+            version_number=1, original_filename="first.pdf", storage_key="pointer/1.pdf",
+            content_type="application/pdf", file_size=100, sha256="1" * 64,
+        )
+        second_version = ContractVersion(
+            version_number=1, original_filename="second.pdf", storage_key="pointer/2.pdf",
+            content_type="application/pdf", file_size=100, sha256="2" * 64,
+        )
+        first_contract.versions.append(first_version)
+        second_contract.versions.append(second_version)
+        first_extraction = ContractVersionExtraction(extracted_at=datetime.now(timezone.utc))
+        second_extraction = ContractVersionExtraction(extracted_at=datetime.now(timezone.utc))
+        first_version.extractions.append(first_extraction)
+        second_version.extractions.append(second_extraction)
+        first_version.current_extraction = first_extraction
+        second_version.current_extraction = second_extraction
+        session.add_all([first_contract, second_contract])
+        session.commit()
+
+        first_version.current_extraction_id = second_extraction.id
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+        else:
+            raise AssertionError("A version must not point to another version's extraction.")
+
+
+def test_clause_analysis_rejects_structure_from_another_extraction_of_same_version():
+    with create_session() as session:
+        _, version, first_extraction, _, _ = _clause_analysis_fixture(session)
+        second_extraction = ContractVersionExtraction(
+            contract_version_id=version.id,
+            extracted_at=datetime.now(timezone.utc),
+        )
+        session.add(second_extraction)
+        session.flush()
+        structure = ContractVersionStructure(
+            contract_version_id=version.id,
+            source_extraction_id=first_extraction.id,
+            status=StructureRecognitionStatus.COMPLETED,
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(structure)
+        session.flush()
+        analysis = ContractVersionClauseAnalysis(
+            contract_version_id=version.id,
+            source_extraction_id=second_extraction.id,
+            source_structure_id=structure.id,
+            ruleset_version="m1-test",
+            status=ClauseAnalysisStatus.PENDING,
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(analysis)
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+        else:
+            raise AssertionError("Structure provenance must match analysis extraction.")
 
 
 def test_clause_span_schema_uses_unicode_code_points_and_rejects_out_of_bounds():

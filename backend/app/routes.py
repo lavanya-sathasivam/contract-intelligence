@@ -661,6 +661,11 @@ def get_contract_version_extraction(
         .options(selectinload(ContractVersionExtraction.blocks))
         .where(ContractVersionExtraction.id == version.current_extraction_id)
     )
+    if extraction is not None and extraction.contract_version_id != version.id:
+        raise HTTPException(
+            status_code=409,
+            detail="The current extraction does not belong to this contract version.",
+        )
     if (
         extraction is None
         or extraction.extracted_at is None
@@ -1453,6 +1458,11 @@ def _completed_version_extraction(
         .options(selectinload(ContractVersionExtraction.blocks))
         .where(ContractVersionExtraction.id == version.current_extraction_id)
     )
+    if extraction is not None and extraction.contract_version_id != version.id:
+        raise HTTPException(
+            status_code=409,
+            detail="The current extraction does not belong to this contract version.",
+        )
     if (
         extraction is None
         or extraction.extracted_at is None

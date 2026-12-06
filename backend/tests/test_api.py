@@ -22,6 +22,7 @@ from app.models import (
     Client,
     Contract,
     ContractClause,
+    ContractStatus,
     ContractExtractionBlock,
     ContractNormalizedBlock,
     ContractQualityWarning,
@@ -2105,6 +2106,43 @@ def test_clause_analysis_is_isolated_between_versions_of_one_contract(api):
     with factory() as session:
         analyses = list(session.scalars(select(ContractVersionClauseAnalysis)).all())
         assert {analysis.contract_version_id for analysis in analyses} == {first["id"], second["id"]}
+
+
+def test_extraction_read_route_rejects_foreign_current_extraction_pointer():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    contract = Contract(id=1, title="Owner", status=ContractStatus.DRAFT)
+    version = SimpleNamespace(
+        id=8,
+        contract_id=1,
+        processing_status=DocumentProcessingStatus.COMPLETED,
+        current_extraction_id=22,
+    )
+    foreign_extraction = SimpleNamespace(
+        id=22,
+        contract_version_id=9,
+        extracted_at=datetime.now(timezone.utc),
+        blocks=[SimpleNamespace()],
+    )
+
+    class FakeSession:
+        def __init__(self):
+            self.scalar_calls = 0
+
+        def get(self, model, object_id):
+            assert model is Contract and object_id == 1
+            return contract
+
+        def scalar(self, _query):
+            self.scalar_calls += 1
+            return version if self.scalar_calls == 1 else foreign_extraction
+
+    with pytest.raises(HTTPException) as error:
+        api_routes.get_contract_version_extraction(1, 8, FakeSession())
+    assert error.value.status_code == 409
 
 
 def test_successful_reextraction_supersedes_clause_results_and_preserves_history(api):
