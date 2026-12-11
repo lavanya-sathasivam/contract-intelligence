@@ -1188,6 +1188,7 @@ def identify_contract_version_clauses(
         for segment in segments:
             clause = ContractClause(
                 analysis_id=analysis.id,
+                contract_version_id=version.id,
                 source_order=segment.source_order,
                 hierarchy_level=0,
                 clause_number=segment.clause_number,

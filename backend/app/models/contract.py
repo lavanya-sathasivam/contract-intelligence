@@ -430,6 +430,12 @@ class ContractClause(Base):
     __table_args__ = (
         UniqueConstraint("analysis_id", "source_order", name="uq_clause_analysis_source_order"),
         UniqueConstraint("id", "analysis_id", name="uq_clause_id_analysis"),
+        Index(
+            "uq_clause_id_contract_version",
+            "id",
+            "contract_version_id",
+            unique=True,
+        ),
         Index("ix_clause_analysis_order", "analysis_id", "source_order"),
         Index("ix_clause_parent", "parent_clause_id"),
         Index("ix_contract_clauses_category", "category"),
@@ -444,6 +450,9 @@ class ContractClause(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     analysis_id: Mapped[int] = mapped_column(ForeignKey("contract_version_clause_analyses.id", ondelete="CASCADE"), nullable=False)
+    contract_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("contract_versions.id", ondelete="SET NULL"), nullable=True
+    )
     parent_clause_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_order: Mapped[int] = mapped_column(Integer, nullable=False)
     hierarchy_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -493,6 +502,12 @@ class ContractClauseSourceSpan(Base):
         ForeignKeyConstraint(["source_block_id", "source_extraction_id"], ["contract_extraction_blocks.id", "contract_extraction_blocks.extraction_id"], name="fk_clause_span_block_extraction", ondelete="CASCADE"),
         ForeignKeyConstraint(["clause_id", "analysis_id"], ["contract_clauses.id", "contract_clauses.analysis_id"], name="fk_clause_span_clause_analysis", ondelete="CASCADE"),
         UniqueConstraint("clause_id", "span_order", name="uq_clause_span_order"),
+        Index(
+            "uq_clause_span_id_clause",
+            "id",
+            "clause_id",
+            unique=True,
+        ),
         Index("ix_clause_span_source_block", "source_block_id"),
         Index("ix_clause_span_extraction", "source_extraction_id"),
         CheckConstraint("span_order >= 0", name="ck_clause_span_order_nonnegative"),

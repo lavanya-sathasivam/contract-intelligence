@@ -40,6 +40,7 @@ from app.models.risk import (
     RiskTaxonomyCategory,
 )
 from app.models.taxonomy import Category, Tag, contract_tags
+from app.models.relationship import ContractRelationship, RelationshipType, ValidationStatus
 
 __all__ = [
     "ClauseAnalysisStatus",
@@ -56,6 +57,7 @@ __all__ = [
     "ContractExtractionBlock",
     "ContractNormalizedBlock",
     "ContractNormalizedBlockStructureElement",
+    "ContractRelationship",
     "ContractRiskFinding",
     "ContractRiskFindingEvidence",
     "ContractRiskReviewEvent",
@@ -73,6 +75,7 @@ __all__ = [
     "ExtractionBlockType",
     "ExtractionQualityLevel",
     "QualityWarningSeverity",
+    "RelationshipType",
     "RiskAssessmentStatus",
     "RiskConfidence",
     "RiskProvisionalSeverity",
@@ -81,5 +84,6 @@ __all__ = [
     "StructureElementType",
     "StructureRecognitionStatus",
     "Tag",
+    "ValidationStatus",
     "contract_tags",
 ]

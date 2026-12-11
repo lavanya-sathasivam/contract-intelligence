@@ -104,9 +104,13 @@ def test_risk_migration_downgrade_refuses_with_data(tmp_path, monkeypatch):
         command.downgrade(config, "0011_clause_lawyer_review")
 
     # Risk data (and Phase 3 data) intact after the refused downgrade.
+    # Note: contract_version_id column was added in M1 (0013), so it does not exist
+    # after downgrade to 0011; verify risk assessments persist instead.
     with Session(engine) as session:
         assert session.scalar(select(ContractVersionRiskAssessment)) is not None
-        assert session.scalar(select(ContractClause)) is not None
+        # Use id-only select to avoid requiring new M1 columns after downgrade
+        assert session.scalar(select(ContractClause.id)) is not None
     engine.dispose()
-    # Still at head; metadata matches.
+    # Bring database back to head for metadata check
+    command.upgrade(config, "head")
     command.check(config)

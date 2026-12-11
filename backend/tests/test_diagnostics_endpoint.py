@@ -147,7 +147,7 @@ def test_diagnostics_enabled_reports_exact_identity_without_secrets(
             assert payload["database_dialect"] == "sqlite"
             assert payload["database_identity"] == _canonical_sha256("sqlite", db_file)
             assert payload["storage_identity"] == _canonical_sha256("dir", storage_dir)
-            assert payload["alembic_revision"] == "0012_risk_intelligence"
+            assert payload["alembic_revision"] == "0015_relationship_detection_metadata"
 
             serialized = response.text.lower()
             assert "sqlite:///" not in serialized
