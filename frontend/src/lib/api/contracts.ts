@@ -14,6 +14,13 @@ import type {
   ContractTagUpdateInput,
   ContractUpdateInput,
   ContractVersionRead,
+  ContractVersionRiskAssessmentStatusRead,
+  ContractRiskAssessmentSummaryRead,
+  ContractRiskFindingRead,
+  ContractRiskEvidenceRead,
+  ContractRiskReviewEventRead,
+  ContractRiskFindingReviewsRead,
+  ContractRiskReviewInput,
 } from "./types";
 
 function validateVersionIds(contractId: number, versionId: number): void {
@@ -402,6 +409,189 @@ export async function updateContractTags(
     throw new ApiError("The API returned an empty or invalid contract.", 200);
   }
   return result;
+}
+
+export async function getContractVersionRiskAssessments(
+  contractId: number,
+  versionId: number,
+  signal?: AbortSignal,
+): Promise<ContractVersionRiskAssessmentStatusRead> {
+  validateVersionIds(contractId, versionId);
+  const result = await requestJson<ContractVersionRiskAssessmentStatusRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid risk assessment status.");
+}
+
+export async function runContractVersionRiskAssessment(
+  contractId: number,
+  versionId: number,
+  rerun = false,
+  signal?: AbortSignal,
+): Promise<ContractVersionRiskAssessmentStatusRead> {
+  validateVersionIds(contractId, versionId);
+  const query = rerun ? "?rerun=true" : "";
+  const result = await requestJson<ContractVersionRiskAssessmentStatusRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments${query}`,
+    { method: "POST", signal },
+  );
+  return requireObject(result, "The API returned invalid risk assessment status.");
+}
+
+export async function getContractVersionRiskAssessment(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskAssessmentSummaryRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskAssessmentSummaryRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid risk assessment detail.");
+}
+
+export async function getContractVersionRiskFindings(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskFindingRead[]> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskFindingRead[]>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings`,
+    { signal },
+  );
+  if (!Array.isArray(result)) {
+    throw new ApiError("The API returned an invalid findings list.", 200);
+  }
+  return result;
+}
+
+export async function getContractVersionRiskFinding(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  findingId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskFindingRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(findingId) || findingId < 1) {
+    throw new RangeError("findingId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskFindingRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings/${findingId}`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid risk finding.");
+}
+
+export async function getContractVersionRiskFindingEvidence(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  findingId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskEvidenceRead[]> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(findingId) || findingId < 1) {
+    throw new RangeError("findingId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskEvidenceRead[]>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings/${findingId}/evidence`,
+    { signal },
+  );
+  if (!Array.isArray(result)) {
+    throw new ApiError("The API returned an invalid evidence list.", 200);
+  }
+  return result;
+}
+
+export async function getContractVersionRiskFindingEvidenceItem(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  findingId: number,
+  evidenceId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskEvidenceRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(findingId) || findingId < 1) {
+    throw new RangeError("findingId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(evidenceId) || evidenceId < 1) {
+    throw new RangeError("evidenceId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskEvidenceRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings/${findingId}/evidence/${evidenceId}`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid risk evidence.");
+}
+
+export async function getContractVersionRiskFindingReviews(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  findingId: number,
+  signal?: AbortSignal,
+): Promise<ContractRiskFindingReviewsRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(findingId) || findingId < 1) {
+    throw new RangeError("findingId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskFindingReviewsRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings/${findingId}/reviews`,
+    { signal },
+  );
+  return requireObject(result, "The API returned invalid risk finding reviews.");
+}
+
+export async function saveContractRiskFindingReview(
+  contractId: number,
+  versionId: number,
+  assessmentId: number,
+  findingId: number,
+  input: ContractRiskReviewInput,
+  signal?: AbortSignal,
+): Promise<ContractRiskFindingReviewsRead> {
+  validateVersionIds(contractId, versionId);
+  if (!Number.isSafeInteger(assessmentId) || assessmentId < 1) {
+    throw new RangeError("assessmentId must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(findingId) || findingId < 1) {
+    throw new RangeError("findingId must be a positive integer.");
+  }
+  const result = await requestJson<ContractRiskFindingReviewsRead>(
+    `/api/contracts/${contractId}/versions/${versionId}/risk-assessments/${assessmentId}/findings/${findingId}/reviews`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    },
+  );
+  return requireObject(result, "The API returned invalid risk review history.");
 }
 
 export async function createContract(

@@ -521,6 +521,12 @@ function VersionCard({
           >
             Review clauses
           </Link>
+          <Link
+            href={`/contracts/${contractId}/versions/${version.id}/risk`}
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-900 hover:bg-rose-100"
+          >
+            Risk intelligence
+          </Link>
           <button
             type="button"
             disabled={downloadDisabled}

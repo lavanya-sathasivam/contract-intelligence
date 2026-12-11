@@ -1,7 +1,7 @@
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Event
 import uuid
 from io import BytesIO
@@ -17,13 +17,17 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
+from app.clause_segmentation import CLAUSE_SEGMENTATION_RULESET_VERSION
 from app.db.session import get_db
 from app.dependencies import get_storage
 from app.main import app
 from app import routes as api_routes
 from app.models import (
     ClauseAnalysisStatus,
+    ClauseClassificationStatus,
     Contract,
+    ContractClause,
+    ContractClauseSourceSpan,
     ContractExtractionBlock,
     ContractStatus,
     ContractVersion,
@@ -32,7 +36,9 @@ from app.models import (
     ContractVersionStructure,
     DocumentProcessingStatus,
     ExtractionBlockType,
+    RiskAssessmentStatus,
 )
+from app.risk_service import create_risk_assessment
 from app.storage import LocalDocumentStorage
 
 
@@ -462,3 +468,209 @@ def test_postgres_concurrent_analysis_requests_do_not_create_duplicate_runs(
                 session.delete(contract)
             session.commit()
         engine.dispose()
+
+
+@pytest.mark.postgres_integration
+def test_postgres_risk_assessment_lifecycle_and_evidence(postgres_api):
+    _client, _storage_root, _client_name = postgres_api
+    session = next(app.dependency_overrides[get_db]())
+    now = datetime.now(UTC)
+    clause_text = (
+        "Supplier shall indemnify and defend Customer against third-party claims."
+    )
+    contract = Contract(title=f"Risk integration {uuid.uuid4()}", status=ContractStatus.DRAFT)
+    version = ContractVersion(
+        contract=contract,
+        version_number=1,
+        original_filename="risk-agreement.pdf",
+        storage_key=f"risk-integration/{uuid.uuid4()}.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        sha256="c" * 64,
+    )
+    extraction = ContractVersionExtraction(extracted_at=now - timedelta(hours=1))
+    block = ContractExtractionBlock(
+        block_index=0,
+        block_type=ExtractionBlockType.PAGE,
+        page_number=2,
+        text=clause_text,
+    )
+    extraction.blocks.append(block)
+    version.extractions.append(extraction)
+    version.current_extraction = extraction
+    analysis = ContractVersionClauseAnalysis(
+        version=version,
+        source_extraction=extraction,
+        ruleset_version=CLAUSE_SEGMENTATION_RULESET_VERSION,
+        status=ClauseAnalysisStatus.COMPLETED,
+        started_at=now - timedelta(hours=1),
+        completed_at=now,
+    )
+    session.add(contract)
+    session.flush()
+    clause = ContractClause(
+        analysis=analysis,
+        source_order=0,
+        hierarchy_level=0,
+        text=clause_text,
+        boundary_confidence=0.9,
+        classification_status=ClauseClassificationStatus.UNCLASSIFIED,
+    )
+    clause.source_spans.append(
+        ContractClauseSourceSpan(
+            analysis_id=analysis.id,
+            source_extraction_id=extraction.id,
+            source_block=block,
+            span_order=0,
+            start_char=0,
+            end_char=len(clause_text),
+        )
+    )
+    session.add(clause)
+    session.commit()
+
+    first = create_risk_assessment(session, contract.id, version.id)
+    assert first.status is RiskAssessmentStatus.COMPLETED
+    assert len(first.findings) == 1
+    finding = first.findings[0]
+    assert finding.rule_id == "RISK-INDEM-01"
+    assert finding.rule_version == "1.0"
+    assert finding.evidence
+    for evidence in finding.evidence:
+        assert evidence.excerpt == block.text[evidence.start_char:evidence.end_char]
+        assert evidence.source_block_id == block.id
+        assert evidence.page_number == 2
+        assert evidence.source_clause_id is None
+
+    rerun = create_risk_assessment(session, contract.id, version.id, explicit_rerun=True)
+    session.refresh(first)
+    assert rerun.id != first.id
+    assert first.status is RiskAssessmentStatus.SUPERSEDED
+    assert len(first.findings) == 1
+    assert rerun.status is RiskAssessmentStatus.COMPLETED
+    assert len(rerun.findings) == 1
+
+
+@pytest.mark.postgres_integration
+def test_postgres_risk_api_evidence_and_review_workflow(postgres_api):
+    client, _storage_root, _client_name = postgres_api
+    session = next(app.dependency_overrides[get_db]())
+    now = datetime.now(UTC)
+    prefix = "😀 "
+    clause_text = (
+        "Supplier shall defend and indemnify Customer from third-party claims."
+    )
+    block_text = prefix + clause_text
+    contract = Contract(
+        title=f"Risk API integration {uuid.uuid4()}", status=ContractStatus.DRAFT
+    )
+    version = ContractVersion(
+        contract=contract,
+        version_number=1,
+        original_filename="risk-api-agreement.pdf",
+        storage_key=f"risk-api-integration/{uuid.uuid4()}.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        sha256="d" * 64,
+    )
+    extraction = ContractVersionExtraction(extracted_at=now - timedelta(hours=1))
+    block = ContractExtractionBlock(
+        block_index=0,
+        block_type=ExtractionBlockType.PAGE,
+        page_number=3,
+        text=block_text,
+    )
+    extraction.blocks.append(block)
+    version.extractions.append(extraction)
+    version.current_extraction = extraction
+    analysis = ContractVersionClauseAnalysis(
+        version=version,
+        source_extraction=extraction,
+        ruleset_version=CLAUSE_SEGMENTATION_RULESET_VERSION,
+        status=ClauseAnalysisStatus.COMPLETED,
+        started_at=now - timedelta(hours=1),
+        completed_at=now,
+    )
+    session.add(contract)
+    session.flush()
+    clause = ContractClause(
+        analysis=analysis,
+        source_order=0,
+        hierarchy_level=0,
+        clause_number="1",
+        heading="Indemnity",
+        text=clause_text,
+        boundary_confidence=0.9,
+        classification_status=ClauseClassificationStatus.UNCLASSIFIED,
+    )
+    clause.source_spans.append(
+        ContractClauseSourceSpan(
+            analysis_id=analysis.id,
+            source_extraction_id=extraction.id,
+            source_block=block,
+            span_order=0,
+            start_char=len(prefix),
+            end_char=len(block_text),
+        )
+    )
+    session.add(clause)
+    session.commit()
+
+    endpoint = (
+        f"/api/contracts/{contract.id}/versions/{version.id}/risk-assessments"
+    )
+    created = client.post(endpoint)
+    assert created.status_code == 200, created.text
+    assessment_id = created.json()["current_assessment_id"]
+    assert created.json()["latest_attempt_status"] == "completed"
+    assert created.json()["assessment_history"][0]["finding_count"] == 1
+
+    findings_response = client.get(f"{endpoint}/{assessment_id}/findings")
+    assert findings_response.status_code == 200, findings_response.text
+    findings = findings_response.json()
+    assert len(findings) == 1
+    assert findings[0]["clause_number"] == "1"
+    assert findings[0]["evidence"]
+    for evidence in findings[0]["evidence"]:
+        start = evidence["start_char"]
+        end = evidence["end_char"]
+        assert evidence["excerpt"] == block_text[start:end]
+        assert end - start == len(evidence["excerpt"])
+        assert evidence["page_number"] == 3
+        assert evidence["source_block_id"] == block.id
+        assert evidence["effective_clause_id"] == clause.id
+        assert evidence["source_clause_id"] is None
+
+    finding_id = findings[0]["id"]
+    reviews_url = f"{endpoint}/{assessment_id}/findings/{finding_id}/reviews"
+    review = client.post(
+        reviews_url,
+        json={
+            "decision": "confirmed",
+            "annotation": "Reviewed against the PostgreSQL source block.",
+        },
+    )
+    assert review.status_code == 201, review.text
+    assert review.json()["latest_decision"] == "confirmed"
+    assert len(review.json()["history"]) == 1
+    assert "reviewer" not in review.json()["history"][0]
+
+    rerun = client.post(endpoint, params={"rerun": "true"})
+    assert rerun.status_code == 200, rerun.text
+    history = rerun.json()["assessment_history"]
+    assert [item["id"] for item in history] == [
+        rerun.json()["current_assessment_id"],
+        assessment_id,
+    ]
+    assert history[0]["is_current"] is True
+    assert history[1]["status"] == "superseded"
+    assert history[1]["is_current"] is False
+
+    historical = client.post(
+        reviews_url, json={"decision": "dismissed"}
+    )
+    assert historical.status_code == 409
+    assert historical.json()["detail"] == (
+        "Historical risk assessments are read-only."
+    )
+    assert client.get(reviews_url).json()["latest_decision"] == "confirmed"

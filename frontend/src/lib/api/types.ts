@@ -357,3 +357,129 @@ export interface ContractListParams {
   category_id?: number;
   tag_ids?: number[];
 }
+
+export type RiskAssessmentStatus =
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed"
+  | "superseded";
+
+export type RiskProvisionalSeverity =
+  | "low"
+  | "medium"
+  | "high"
+  | "critical"
+  | "unknown";
+
+export type RiskConfidence = "strong" | "moderate";
+
+export type RiskTaxonomyCategory =
+  | "liability_exclusions"
+  | "indemnification"
+  | "termination_renewal"
+  | "payment_financial_terms"
+  | "warranties_remedies"
+  | "intellectual_property"
+  | "confidentiality_data_handling"
+  | "dispute_resolution_governing_law";
+
+export type RiskReviewDecision = "confirmed" | "dismissed" | "needs_more_context";
+
+export interface ContractRiskAssessmentSummaryRead {
+  id: number;
+  contract_id: number;
+  version_id: number;
+  clause_analysis_id: number;
+  source_extraction_id: number;
+  taxonomy_version: string;
+  ruleset_version: string;
+  status: RiskAssessmentStatus;
+  started_at: string;
+  completed_at: string | null;
+  failure_detail: string | null;
+  finding_count: number;
+  is_current: boolean;
+}
+
+export interface ContractVersionRiskAssessmentStatusRead {
+  contract_id: number;
+  version_id: number;
+  source_extraction_id: number | null;
+  current_analysis_id: number | null;
+  current_assessment_id: number | null;
+  is_current: boolean;
+  latest_attempt_id: number | null;
+  latest_attempt_status: RiskAssessmentStatus | null;
+  latest_attempt_failure_detail: string | null;
+  assessment_history: ContractRiskAssessmentSummaryRead[];
+}
+
+export interface ContractRiskEvidenceRead {
+  id: number;
+  finding_id: number;
+  assessment_id: number;
+  clause_analysis_id: number;
+  source_clause_id: number | null;
+  effective_clause_id: number;
+  effective_clause_number: string | null;
+  effective_clause_heading: string | null;
+  source_clause_number: string | null;
+  source_clause_heading: string | null;
+  source_extraction_id: number;
+  source_block_id: number;
+  source_block_index: number;
+  page_number: number | null;
+  evidence_order: number;
+  start_char: number;
+  end_char: number;
+  excerpt: string;
+  condition_code: string;
+}
+
+export interface ContractRiskReviewEventRead {
+  id: number;
+  finding_id: number;
+  assessment_id: number;
+  decision: RiskReviewDecision;
+  annotation: string | null;
+  created_at: string;
+}
+
+export interface ContractRiskFindingRead {
+  id: number;
+  assessment_id: number;
+  clause_analysis_id: number;
+  clause_id: number;
+  clause_number: string | null;
+  clause_heading: string | null;
+  clause_text: string;
+  rule_id: string;
+  rule_version: string;
+  category: RiskTaxonomyCategory;
+  explanation: string;
+  matched_conditions: string[];
+  provisional_severity: RiskProvisionalSeverity;
+  confidence: RiskConfidence;
+  uncertainty_codes: string[];
+  fingerprint: string;
+  evidence: ContractRiskEvidenceRead[];
+  latest_review: ContractRiskReviewEventRead | null;
+  review_count: number;
+  review_history: ContractRiskReviewEventRead[];
+}
+
+export interface ContractRiskReviewInput {
+  decision: RiskReviewDecision;
+  annotation?: string | null;
+}
+
+export interface ContractRiskFindingReviewsRead {
+  contract_id: number;
+  version_id: number;
+  assessment_id: number;
+  finding_id: number;
+  latest_decision: RiskReviewDecision | null;
+  latest_annotation: string | null;
+  history: ContractRiskReviewEventRead[];
+}

@@ -19,6 +19,13 @@ from app.models.contract import (
     StructureElementType,
     StructureRecognitionStatus,
 )
+from app.models.risk import (
+    RiskAssessmentStatus,
+    RiskConfidence,
+    RiskProvisionalSeverity,
+    RiskReviewDecision,
+    RiskTaxonomyCategory,
+)
 
 
 class ContractClauseSourceSpanRead(BaseModel):
@@ -413,3 +420,124 @@ class ContractTagUpdate(BaseModel):
         if any(tag_id < 1 for tag_id in value):
             raise ValueError("tag_ids must contain positive integers.")
         return value
+
+
+class ContractRiskAssessmentSummaryRead(BaseModel):
+    """Assessment provenance only; there is no aggregate risk score."""
+
+    id: int
+    contract_id: int
+    version_id: int
+    clause_analysis_id: int
+    source_extraction_id: int
+    taxonomy_version: str
+    ruleset_version: str
+    status: RiskAssessmentStatus
+    started_at: datetime
+    completed_at: datetime | None
+    failure_detail: str | None
+    finding_count: int
+    is_current: bool
+
+
+class ContractRiskAssessmentRead(ContractRiskAssessmentSummaryRead):
+    pass
+
+
+class ContractVersionRiskAssessmentStatusRead(BaseModel):
+    contract_id: int
+    version_id: int
+    source_extraction_id: int | None
+    current_analysis_id: int | None
+    current_assessment_id: int | None
+    is_current: bool
+    latest_attempt_id: int | None
+    latest_attempt_status: RiskAssessmentStatus | None
+    latest_attempt_failure_detail: str | None
+    assessment_history: list[ContractRiskAssessmentSummaryRead] = Field(
+        default_factory=list
+    )
+
+
+class ContractRiskEvidenceRead(BaseModel):
+    """Original-source fragment; offsets are code points and end_char is exclusive."""
+
+    id: int
+    finding_id: int
+    assessment_id: int
+    clause_analysis_id: int
+    source_clause_id: int | None
+    effective_clause_id: int
+    effective_clause_number: str | None
+    effective_clause_heading: str | None
+    source_clause_number: str | None
+    source_clause_heading: str | None
+    source_extraction_id: int
+    source_block_id: int
+    source_block_index: int
+    page_number: int | None
+    evidence_order: int
+    start_char: int
+    end_char: int
+    excerpt: str
+    condition_code: str
+
+
+class ContractRiskReviewEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    finding_id: int
+    assessment_id: int
+    decision: RiskReviewDecision
+    annotation: str | None
+    created_at: datetime
+
+
+class ContractRiskFindingRead(BaseModel):
+    """Deterministic finding plus its source evidence and append-only reviews."""
+
+    id: int
+    assessment_id: int
+    clause_analysis_id: int
+    clause_id: int
+    clause_number: str | None
+    clause_heading: str | None
+    clause_text: str
+    rule_id: str
+    rule_version: str
+    category: RiskTaxonomyCategory
+    explanation: str
+    matched_conditions: list[str]
+    provisional_severity: RiskProvisionalSeverity
+    confidence: RiskConfidence
+    uncertainty_codes: list[str]
+    fingerprint: str
+    evidence: list[ContractRiskEvidenceRead]
+    latest_review: ContractRiskReviewEventRead | None
+    review_count: int
+    review_history: list[ContractRiskReviewEventRead]
+
+
+class ContractRiskReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: RiskReviewDecision
+    annotation: str | None = Field(default=None, max_length=5000)
+
+    @field_validator("annotation")
+    @classmethod
+    def annotation_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("annotation must not be blank.")
+        return value
+
+
+class ContractRiskFindingReviewsRead(BaseModel):
+    contract_id: int
+    version_id: int
+    assessment_id: int
+    finding_id: int
+    latest_decision: RiskReviewDecision | None
+    latest_annotation: str | None
+    history: list[ContractRiskReviewEventRead]

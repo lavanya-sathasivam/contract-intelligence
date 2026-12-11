@@ -28,6 +28,17 @@ from app.models.contract import (
     StructureElementType,
     StructureRecognitionStatus,
 )
+from app.models.risk import (
+    ContractRiskFinding,
+    ContractRiskFindingEvidence,
+    ContractRiskReviewEvent,
+    ContractVersionRiskAssessment,
+    RiskAssessmentStatus,
+    RiskConfidence,
+    RiskProvisionalSeverity,
+    RiskReviewDecision,
+    RiskTaxonomyCategory,
+)
 from app.models.taxonomy import Category, Tag, contract_tags
 
 __all__ = [
@@ -45,6 +56,10 @@ __all__ = [
     "ContractExtractionBlock",
     "ContractNormalizedBlock",
     "ContractNormalizedBlockStructureElement",
+    "ContractRiskFinding",
+    "ContractRiskFindingEvidence",
+    "ContractRiskReviewEvent",
+    "ContractVersionRiskAssessment",
     "ContractQualityWarning",
     "ContractStructureElement",
     "ContractStatus",
@@ -58,6 +73,11 @@ __all__ = [
     "ExtractionBlockType",
     "ExtractionQualityLevel",
     "QualityWarningSeverity",
+    "RiskAssessmentStatus",
+    "RiskConfidence",
+    "RiskProvisionalSeverity",
+    "RiskReviewDecision",
+    "RiskTaxonomyCategory",
     "StructureElementType",
     "StructureRecognitionStatus",
     "Tag",
