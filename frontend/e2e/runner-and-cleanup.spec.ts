@@ -75,11 +75,12 @@ function spawnControlledBackendProcess(
   config: TestBackendConfig,
   env: NodeJS.ProcessEnv,
 ): child_process.ChildProcess {
+  // Write script to temp file to avoid node -e argument parsing issues
   const script = `
 const http = require("http");
-const port = Number(process.argv[1]);
-const dbId = process.argv[2];
-const storageId = process.argv[3];
+const port = Number(process.argv[2]);
+const dbId = process.argv[3];
+const storageId = process.argv[4];
 const server = http.createServer((req, res) => {
   if (req.url === "/api/__test/diagnostics") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -97,9 +98,7 @@ const server = http.createServer((req, res) => {
   res.end("Not found");
 });
 server.on("error", (err) => {
-  // Write to stderr synchronously using console.error which flushes automatically
   console.error("ERROR: [Errno 10048] error while attempting to bind on address ('127.0.0.1', " + port + "): " + err.code);
-  // Small delay to ensure stderr is flushed, then exit
   setTimeout(() => process.exit(1), 10);
 });
 server.listen(port, "127.0.0.1");
@@ -107,9 +106,11 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
 `;
   const expectedDbId = computeCanonicalPathIdentity("sqlite", config.dbPath);
   const expectedStorageId = computeCanonicalPathIdentity("dir", config.storageRoot);
+  const scriptPath = path.join(config.tempRoot, `controlled_backend_${port}.js`);
+  fs.writeFileSync(scriptPath, script, "utf8");
   return child_process.spawn(
     process.execPath,
-    ["-e", script, String(port), expectedDbId, expectedStorageId],
+    [scriptPath, String(port), expectedDbId, expectedStorageId],
     { env, stdio: ["ignore", "pipe", "pipe"] },
   );
 }
@@ -429,6 +430,7 @@ test.describe("Test Backend Runner & Strict Cleanup Failure-Path Suite", () => {
         skipDbInit: true,
         maxPortAttempts: 4,
         pollIntervalMs: 100,
+        startupTimeoutMs: 5000,
         portSelector: async (attempt) => (attempt <= 2 ? busyPort : freePort),
         spawnBackendProcess: (port, cfg, env) => {
           const child = spawnControlledBackendProcess(port, cfg, env);
@@ -474,6 +476,7 @@ test.describe("Test Backend Runner & Strict Cleanup Failure-Path Suite", () => {
           skipDbInit: true,
           maxPortAttempts: 3,
           pollIntervalMs: 100,
+          startupTimeoutMs: 5000,
           portSelector: async () => busyPort,
           spawnBackendProcess: (port, cfg, env) => {
             const child = spawnControlledBackendProcess(port, cfg, env);

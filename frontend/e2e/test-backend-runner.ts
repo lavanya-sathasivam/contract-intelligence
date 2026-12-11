@@ -1220,22 +1220,53 @@ export async function stopTestBackendProcess(backend: TestBackendProcess): Promi
 
 export function removeTemporaryDatabaseFiles(dbPath: string): void {
   const candidates = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`];
+  const maxRetries = process.platform === "win32" ? 10 : 1;
+  const retryDelayMs = 200;
+
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+    if (!fs.existsSync(candidate)) {
+      continue;
+    }
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
         fs.unlinkSync(candidate);
+        lastError = null;
+        break;
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        throw new DatabaseCleanupError(
-          `Failed to delete temporary database file at ${candidate}: ${message}`,
-          err,
-        );
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const isBusy =
+          lastError.message.includes("EBUSY") ||
+          lastError.message.includes("EPERM") ||
+          lastError.message.includes("EACCES") ||
+          (lastError as NodeJS.ErrnoException).code === "EBUSY" ||
+          (lastError as NodeJS.ErrnoException).code === "EPERM" ||
+          (lastError as NodeJS.ErrnoException).code === "EACCES";
+        if (isBusy && attempt < maxRetries) {
+          // Wait for Windows file handle to be released
+          const delay = retryDelayMs * attempt;
+          const start = Date.now();
+          while (Date.now() - start < delay) {
+            // busy-wait to avoid setTimeout overhead in sync context
+          }
+          continue;
+        }
+        // Non-retryable error or retries exhausted
+        break;
       }
-      if (fs.existsSync(candidate)) {
-        throw new DatabaseCleanupError(
-          `Temporary database file still exists after deletion: ${candidate}`,
-        );
-      }
+    }
+    if (lastError) {
+      const message = lastError.message;
+      throw new DatabaseCleanupError(
+        `Failed to delete temporary database file at ${candidate} after ${maxRetries} attempt(s): ${message}`,
+        lastError,
+      );
+    }
+    // Verify deletion
+    if (fs.existsSync(candidate)) {
+      throw new DatabaseCleanupError(
+        `Temporary database file still exists after deletion: ${candidate}`,
+      );
     }
   }
 }
